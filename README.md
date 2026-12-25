@@ -23,6 +23,16 @@ Dellivery ships cash-on-delivery (COD) orders for ~2,000 D2C brands, where **18%
 
 ---
 
+## Video Walkthrough & Presentation Deck
+
+- **Full Narrated Video Walkthrough (`3m48s` · `1280×720` MP4 with Indian Male Voiceover):**  
+  Introduces **Anurag Kumar Singh** (AI FDE & Open Source Developer), covers the COD NDR business problem, complete tech stack, live Chrome walkthrough (`/`, `/console`, Hindi/Tamil UI switch, Takeover/Release, live Customer Chat confirmation, `/console/eval`, `/console/brands`), core advantages, verified benchmarks, and Oracle Cloud deployment.  
+  [Watch / Download Video Walkthrough](docs/media/Dellivery_NDR_Rescue_Walkthrough.mp4) · [Direct Raw MP4](https://github.com/auronsta/dellivery-ndr-rescue/raw/main/docs/media/Dellivery_NDR_Rescue_Walkthrough.mp4)
+- **Presentation Deck (`7` Slides · Widescreen PPTX):**  
+  [Download Pitch & Architecture Slides](docs/media/Dellivery_NDR_Rescue_Pitch.pptx) · [Direct Raw PPTX](https://github.com/auronsta/dellivery-ndr-rescue/raw/main/docs/media/Dellivery_NDR_Rescue_Pitch.pptx)
+
+---
+
 ## Screenshots
 
 ### Desktop Platform & Operations Console (`1440×900`)
