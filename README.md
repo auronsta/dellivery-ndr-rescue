@@ -172,8 +172,9 @@ flowchart TD
 │   └── lib/i18n.mjs         # 4-language UI dictionary (EN / HI / Hinglish / TA)
 ├── tests/                   # Pytest unit, contract, PostgreSQL, TMS fault, reliability & security suites
 ├── Dockerfile               # Two-stage production container with /api/health check
-├── docker-compose.yml       # PostgreSQL 16 + Single-replica App stack
-└── render.yaml              # Render Blueprint (Docker web service + managed PostgreSQL 16)
+├── docker-compose.yml       # PostgreSQL 16 + Single-replica App (+ optional Caddy HTTPS profile)
+├── Caddyfile                # Automatic HTTPS reverse proxy for Oracle Cloud / VPS domains
+└── render.yaml              # Optional Render Blueprint (Docker + managed PostgreSQL 16)
 ```
 
 ---
@@ -209,8 +210,40 @@ docker compose up --build -d
 - **Customer Web Chat:** `http://localhost:3000/c/{conversation_id}?t={chat_token}`
 - **Health Check:** `http://localhost:3000/api/health`
 
-### Option 3 — Cloud Deployment (`render.yaml`)
-Connect `https://github.com/auronsta/dellivery-ndr-rescue` as a **Render Blueprint** using [render.yaml](render.yaml) (`numInstances: 1` for background poller safety + managed PostgreSQL 16). Provide `TMS_API_KEY` and `LLM_API_KEY` in the dashboard.
+### Option 3 — Oracle Cloud Always Free Server (OCI Ubuntu ARM64 / AMD)
+
+The multi-stage [Dockerfile](Dockerfile) (`node:22-slim`, `python:3.12-slim`) and `postgres:16-alpine` support both **ARM64 (Ampere A1 Free Tier)** and **x86_64** natively.
+
+1. **Open OCI Firewall & VM Ports:**
+   - In **OCI Console -> Virtual Cloud Networks -> Security List -> Ingress Rules**, allow TCP `80`, `443` (and `3000` if testing without reverse proxy) from `0.0.0.0/0`.
+   - On the Ubuntu VM, install Docker Engine + Compose and open `iptables`:
+     ```bash
+     sudo apt-get update && sudo apt-get install -y docker.io docker-compose-plugin git curl
+     sudo systemctl enable --now docker
+     sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 80 -j ACCEPT
+     sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 443 -j ACCEPT
+     sudo netfilter-persistent save || true
+     ```
+2. **Clone & Configure `.env`:**
+   ```bash
+   git clone https://github.com/auronsta/dellivery-ndr-rescue.git
+   cd dellivery-ndr-rescue
+   cp .env.example .env
+   # Set TMS_API_KEY, LLM_PROVIDER/LLM_API_KEY, SESSION_SECRET, EVAL_HOOKS_ENABLED=1
+   # For HTTPS with Caddy, set SITE_ADDRESS=your-domain-or-duckdns.org
+   ```
+3. **Launch Stack (PostgreSQL 16 + FastAPI/Next.js + Caddy Auto-HTTPS):**
+   ```bash
+   sudo docker compose --profile https up --build -d
+   # Or without HTTPS reverse proxy (port 3000 direct):
+   # sudo docker compose up --build -d
+   ```
+4. **Verify Public Deployment:**
+   ```bash
+   curl -sf https://<your-domain>/api/health
+   ```
+
+*(Alternatively, [render.yaml](render.yaml) provides a 1-click Render Blueprint with `numInstances: 1` and managed PostgreSQL 16.)*
 
 ---
 

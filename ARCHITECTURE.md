@@ -34,8 +34,8 @@ flowchart LR
 1. **Pure Separation: Next.js 16 Frontend (`:3000`) + Python/FastAPI Backend (`:8000`).**  
    All business logic, API routing, AI orchestration, TMS HTTP resilience, background jobs, and SQLAlchemy 2.0 database access run in Python (`uvicorn backend.main:app`). Node.js runs strictly to build and serve the React 19 UI (including Ops Console routes `/console`, `/console/shipments`, `/console/conversations`, `/console/eval`, `/console/brands`, `/console/help`, WCAG accessibility controls, and 4-language UI dictionary `src/lib/i18n.mjs`) and proxy `/api/:path*` to `BACKEND_URL`, keeping single-origin compatibility for browser sessions and evaluation callers with zero Node.js backend code.
 
-2. **Containerized Production Boot (`Dockerfile`, `docker-compose.yml`, `render.yaml`).**  
-   `scripts/start.sh` ensures Alembic migrations (`alembic upgrade head` or `stamp head` for pre-existing tables) run before starting Uvicorn (`:8000`) and Next.js (`:3000`). Both [docker-compose.yml](docker-compose.yml) and [render.yaml](render.yaml) run PostgreSQL 16 paired with a single app replica so `backend/jobs.py` background polling never duplicates.
+2. **Containerized Production Boot (`Dockerfile`, `docker-compose.yml`, `Caddyfile`, `render.yaml`).**  
+   `scripts/start.sh` ensures Alembic migrations (`alembic upgrade head` or `stamp head` for pre-existing tables) run before starting Uvicorn (`:8000`) and Next.js (`:3000`). [docker-compose.yml](docker-compose.yml) (targeted for Oracle Cloud Always Free ARM64/AMD servers with optional `caddy` auto-HTTPS via [Caddyfile](Caddyfile)) and [render.yaml](render.yaml) both run PostgreSQL 16 paired with a single app replica so `backend/jobs.py` background polling never duplicates.
 
 3. **LLM for understanding, deterministic rules for action, templates for speech.**  
    Customer-facing commitments (dates, slots, addresses, prepaid links, RTO, opt-out) are never generated free-form by an LLM (`backend/agent/policy.py` + `backend/agent/templates.py`), preventing hallucinated discounts or refunds.
