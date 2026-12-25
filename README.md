@@ -23,6 +23,26 @@ Dellivery ships cash-on-delivery (COD) orders for ~2,000 D2C brands, where **18%
 
 ---
 
+## Screenshots
+
+### Desktop Platform & Operations Console (`1440×900`)
+
+| Landing Page | Operations Overview |
+| :---: | :---: |
+| ![Landing Page](docs/screenshots/home_desktop.png) | ![Operations Overview](docs/screenshots/console_desktop.png) |
+
+| Shipment Detail, Conversation & TMS Audit Timeline |
+| :---: |
+| ![Shipment Detail & Timeline](docs/screenshots/detail_desktop.png) |
+
+### Mobile Console & Multilingual Web Chat (`390×844`)
+
+| Mobile Operations Console | Customer Chat (English & Hindi) |
+| :---: | :---: |
+| ![Mobile Console](docs/screenshots/console_mobile.png) | ![Mobile Customer Chat](docs/screenshots/chat_mobile.png) |
+
+---
+
 ## System Architecture
 
 ### 1. End-to-End Platform Flow
