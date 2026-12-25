@@ -1,0 +1,18 @@
+[project]
+name = "dellivery-ndr-rescue-backend"
+version = "1.0.0"
+description = "Python/FastAPI backend for Dellivery NDR Rescue"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.32.0",
+  "pydantic>=2.9.0",
+  "httpx>=0.27.0",
+  "sqlalchemy>=2.0.0",
+  "alembic>=1.13.0",
+  "psycopg[binary]>=3.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

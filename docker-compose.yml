@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-dellivery_ndr}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-dellivery_ndr}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      BACKEND_PORT: "8000"
+      BACKEND_URL: "http://127.0.0.1:8000"
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-dellivery_ndr}"
+      TMS_BASE_URL: "${TMS_BASE_URL:-https://d2fx6o52qv8n2b.cloudfront.net}"
+      TMS_API_KEY: "${TMS_API_KEY:-}"
+      LLM_PROVIDER: "${LLM_PROVIDER:-local}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-https://api.openai.com/v1}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_MODEL: "${LLM_MODEL:-gpt-4o-mini}"
+      EVAL_HOOKS_ENABLED: "${EVAL_HOOKS_ENABLED:-1}"
+      AUTO_START_NEW: "${AUTO_START_NEW:-1}"
+      SEED_DEMO: "${SEED_DEMO:-1}"
+      SEED_DEMO_COUNT: "${SEED_DEMO_COUNT:-60}"
+      OPS_NAME: "${OPS_NAME:-NDR Desk}"
+      OPS_API_TOKEN: "${OPS_API_TOKEN:-}"
+      SESSION_SECRET: "${SESSION_SECRET:-}"
+      OPS_ALLOWED_BRANDS: "${OPS_ALLOWED_BRANDS:-}"
+    volumes:
+      - app_db:/app/db
+
+volumes:
+  pg_data:
+  app_db:

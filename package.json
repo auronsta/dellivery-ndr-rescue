@@ -1,0 +1,26 @@
+{
+  "name": "dellivery-ndr-rescue",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dellivery NDR Rescue: Next.js frontend + Python/FastAPI backend for saving failed COD deliveries and syncing outcomes idempotently to the TMS.",
+  "scripts": {
+    "dev": "bash scripts/dev.sh",
+    "build": "next build",
+    "start": "bash scripts/start.sh",
+    "test": "pytest -v",
+    "eval": "python3 scripts/eval_harness.py",
+    "seed": "python3 scripts/seed_demo.py"
+  },
+  "dependencies": {
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "tailwindcss": "^4.3.5",
+    "typescript": "7.1.2"
+  }
+}

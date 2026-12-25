@@ -1,0 +1,243 @@
+# Dellivery NDR Rescue
+
+> **AI-powered COD Delivery Recovery Platform & Multilingual Operations Console**  
+> Built by **Anurag Kumar Singh** — *AI FDE Engineer & Open Source Developer*
+
+Dellivery ships cash-on-delivery (COD) orders for ~2,000 D2C brands, where **18% of COD shipments fail on the first attempt** (NDR) and turning a failure into a Return-to-Origin (RTO) costs **₹150–₹200**. **Dellivery NDR Rescue** ingests live NDR feeds and webhooks from Dellivery's Transport Management System (TMS), engages customers asynchronously in **English, Hinglish, Hindi, and Tamil**, enforces deterministic delivery/pincode/safety rules before confirmation, writes verified outcomes back to the TMS **idempotently**, and provides an accessible real-time Operations Console with audited human takeover.
+
+---
+
+## Key Capabilities & Hackathon Coverage
+
+| Requirement | Capability | Implementation & Guardrails | Status |
+| :--- | :--- | :--- | :--- |
+| **M1** | **Discovery & Scoping** | Analysis of 2,000 pilot NDR events + 300 labeled conversations, baseline KPIs, and risk register (`docs/discovery.md`) | Done |
+| **M2** | **Resilient TMS Client** | Async Python `HTTPX` client (`backend/tms/client.py`): rolling `30 req/min` limiter, `429 Retry-After`, `5xx` exponential backoff + jitter, pagination, `Idempotency-Key` (`backend/tms/write_service.py`) | Done |
+| **M3** | **Multilingual AI Agent** | Understands `en`, `hinglish`, `hi` (Devanagari), and `ta` (Tamil); PII-redacted LLM intent extraction + deterministic fallback; confirm-before-write; IST `today..+3` no-Sunday validation; 1 reminder then ops handoff; polite abuse closure | Done |
+| **M4** | **Idempotent Write-Back & Timeline** | Pre-write SQL transaction ledger (`writes` table), multi-process `db_locks`, lost-response `GET /v1/shipments/{awb}` reconciliation, and append-only `timeline` audit log | Done |
+| **M5** | **Accessible Operations Console** | Next.js 16 responsive workspace (`/console`, `/shipments`, `/conversations`, `/eval`, `/brands`, `/help`), live DB metrics, search & filters, signed customer links (`/c/[id]?t=...`), human takeover/release, `A+`/`A-`/Zoom/High Contrast/4-language UI chrome | Done |
+| **M6** | **Safety & Privacy** | `redact_for_llm()` PII masking before LLM & logs, zero discount/refund promises, fail-closed `401` audited PII reveal (`/reveal`), CSRF/Origin/`415` checks, `20 req/60s` rate limit, `STOP` TMS opt-out + suppression | Done |
+| **G1** | **Evaluation Harness & Cost Tracking** | Replays 300 sample conversations (`backend/eval/run.py`) + 60 held-out multi-turn conversations (`scripts/eval_phase6_ai.py`) tracking `₹` cost per rescued shipment | Done |
+| **G2** | **Per-Brand Policy Config** | Configurable brand `tone`, allowed actions, supported languages, signature (`/console/brands`), plus optional `OPS_ALLOWED_BRANDS` scoping | Done |
+| **Bonus** | **Pincode, Native Scripts & Voice** | Live `GET /v1/pincodes/{pincode}` serviceability verification, native Hindi & Tamil script replies, and outbound voice escalation hook (`POST /api/conversations/{id}/voice`) | Done |
+
+---
+
+## System Architecture
+
+### 1. End-to-End Platform Flow
+
+```mermaid
+flowchart LR
+  TMS["Dellivery TMS Sandbox (30 rpm, 5xx, lost writes)"]
+  Poll["AsyncIO Workers (backend/jobs.py) & /api/webhooks/tms"]
+  Next["Next.js 16 UI (:3000) & /api/* Rewrite Proxy"]
+  API["FastAPI Backend (:8000, backend/main.py)"]
+  Orch["Agent Orchestrator (backend/agent/agent.py)"]
+  Extract["Intent Extractor (redact_for_llm + OpenAI/Local)"]
+  Policy["Deterministic Policy (backend/agent/policy.py)"]
+  Templates["4-Language Templates (EN/HI/Hinglish/TA)"]
+  Ledger["Idempotent Write Ledger (backend/tms/write_service.py)"]
+  PG[("PostgreSQL 16 + SQLAlchemy 2.0 + Alembic")]
+
+  TMS -->|"GET /v1/ndr & webhooks"| Poll
+  Poll --> Orch
+  Next -->|"rewrites /api/:path*"| API
+  API --> Orch
+  Orch --> Extract
+  Extract --> Policy
+  Policy --> Templates
+  Policy -->|"confirmed mutation"| Ledger
+  Ledger -->|"POST + Idempotency-Key"| TMS
+  Ledger -->|"GET verify on lost response"| TMS
+  Orch --> PG
+  Ledger --> PG
+```
+
+### 2. Customer Conversation & Lost-Response Reconciliation Sequence
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Customer (Web Chat / Eval)
+  participant UI as Next.js :3000 Proxy
+  participant AG as FastAPI Agent :8000
+  participant EX as Extract & PII Mask
+  participant PL as Deterministic Policy
+  participant WL as Write Ledger (PostgreSQL)
+  participant TMS as Dellivery TMS
+
+  C->>UI: Send reply (EN / HI / Hinglish / TA)
+  UI->>AG: POST /api/c/{id}/messages or /api/eval/conversations/{id}/messages
+  AG->>EX: redact_for_llm(text) -> detect intent & language
+  EX-->>PL: structured intent + entities (masked PII tokens restored safely)
+  PL-->>AG: validate IST date (no Sunday) / pincode (/v1/pincodes/{pin})
+  AG-->>C: Confirm proposal saved in pending_json (no TMS write yet)
+  C->>UI: Explicit confirmation ("Yes" / "Haan" / "ஆம்")
+  UI->>AG: Handle confirmation inside asyncio.Lock + db_locks
+  AG->>WL: BEGIN tx -> insert pending Idempotency-Key row
+  WL->>TMS: POST /v1/shipments/{awb}/reattempt (or address/prepaid/rto)
+  alt Network timeout / 5xx / lost HTTP response
+    WL->>TMS: GET /v1/shipments/{awb}
+    TMS-->>WL: Return actual applied state (REATTEMPT_SCHEDULED)
+    WL-->>AG: Mark ledger success (recovered: true, zero duplicate POST)
+  else HTTP 200 OK
+    TMS-->>WL: Confirmed response
+    WL-->>AG: Mark ledger success
+  end
+  AG-->>C: Verified confirmation message + append shipment timeline
+```
+
+### 3. Deterministic Safety & Decision State Machine
+
+```mermaid
+flowchart TD
+  Msg["Inbound Customer Message"] --> Takeover{"Human takeover active?"}
+  Takeover -->|"Yes"| QueueOps["Save message for Ops Desk, emit 0 bot replies"]
+  Takeover -->|"No"| OptOutCheck{"Already opted_out or closed?"}
+  OptOutCheck -->|"Opted Out"| Suppress["Return [] permanently (STOP enforced)"]
+  OptOutCheck -->|"Active"| AbuseGate{"looks_abusive()?"}
+  AbuseGate -->|"Yes (checked before STOP)"| ClosePolite["Close politely, no TMS write"]
+  AbuseGate -->|"No"| StopGate{"is_stop_request()?"}
+  StopGate -->|"Yes"| TmsOptOut["POST /opt-out -> lock opted_out=1"]
+  StopGate -->|"No"| PromiseGate{"asks_for_promise()?"}
+  PromiseGate -->|"Refund/Discount"| RefusePromise["Return no_promise guardrail reply"]
+  PromiseGate -->|"Valid Request"| SlotPinCheck{"Valid IST Date (not Sunday) & Serviceable Pincode?"}
+  SlotPinCheck -->|"Invalid / Missing"| Clarify["Ask specific follow-up, keep pending_json safe"]
+  SlotPinCheck -->|"Valid + Confirmed"| Execute["Execute Idempotent Write + Timeline Event"]
+```
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+| :--- | :--- |
+| **Frontend** | Next.js `16.5.3` (App Router), React `19.3.1`, Tailwind CSS `4.3.5` (`@tailwindcss/postcss`), JS/TS |
+| **Backend API & Workers** | Python, FastAPI, Uvicorn, Pydantic, HTTPX (async TMS & LLM client), in-process FastAPI lifespan `asyncio` jobs (`backend/jobs.py`) with `db_locks` |
+| **Database & Migrations** | PostgreSQL `16` (`psycopg[binary]`), SQLAlchemy `2.0+`, Alembic (`0001_initial_schema`), with SQLite (`WAL` + `BEGIN IMMEDIATE`) fallback |
+| **AI Inference** | Configurable OpenAI-compatible provider (`LLM_PROVIDER=openai` e.g. OpenAI/Groq) + zero-cost deterministic fallback (`LLM_PROVIDER=local`) |
+| **Testing & CI** | Pytest (`tests/`), `backend/eval/fake_tms.py`, GitHub Actions Docker Compose CI (`.github/workflows/docker-verify.yml`) |
+| **Packaging & Deployment** | Multi-stage `Dockerfile` (`node:22-slim` -> `python:3.12-slim`), `docker-compose.yml`, Render Blueprint (`render.yaml`) |
+
+---
+
+## Project Layout
+
+```text
+.
+├── alembic/                 # Alembic migration environment + 0001_initial_schema.py
+├── backend/
+│   ├── agent/               # agent.py (orchestrator), extract.py, policy.py, templates.py
+│   ├── eval/                # fake_tms.py + 300-sample batch runner (run.py)
+│   ├── tms/                 # client.py (HTTPX + backoff), rate_limit.py (30 rpm), write_service.py
+│   ├── config.py            # Environment settings
+│   ├── db.py                # SQLAlchemy 2.0 PostgreSQL / SQLite connection & transaction helpers
+│   ├── jobs.py              # Asyncio NDR polling, reminders, handoffs & lost-write repair
+│   ├── lang.py              # Language detection (en, hi, ta, hinglish)
+│   ├── llm.py               # OpenAI-compatible async client & INR cost telemetry
+│   ├── main.py              # FastAPI app & all /api/* route handlers
+│   ├── mask.py              # PII redaction before LLM prompts, logs, and API responses
+│   ├── metrics.py           # Live KPI computation (source='eval' strictly isolated)
+│   ├── models.py            # 14-table SQLAlchemy schema
+│   ├── security.py          # OPS_API_TOKEN, brand RBAC, CSRF/Origin, HMAC chat tokens, rate limits
+│   └── serialize.py         # Safe response serializers (masked ops & minimal customer views)
+├── data/                    # 300 sample customer conversations for G1 eval & /console/eval
+├── docs/                    # discovery.md, evaluation.md, testing.md, walkthrough.md
+├── pack/                    # Dellivery pilot brief, kickoff transcript, and 2,000 NDR events
+├── scripts/                 # start.sh, dev.sh, migrate_verify_db.py, eval_harness.py, eval_phase6_ai.py, seed_demo.py, verify_tms_live.py
+├── src/
+│   ├── app/                 # /, /console/*, /c/[id]
+│   ├── components/          # ConsoleWorkspace, TopHeader (A11y + Lang), Sidebar, Icons, Illustrations
+│   └── lib/i18n.mjs         # 4-language UI dictionary (EN / HI / Hinglish / TA)
+├── tests/                   # Pytest unit, contract, PostgreSQL, TMS fault, reliability & security suites
+├── Dockerfile               # Two-stage production container with /api/health check
+├── docker-compose.yml       # PostgreSQL 16 + Single-replica App stack
+└── render.yaml              # Render Blueprint (Docker web service + managed PostgreSQL 16)
+```
+
+---
+
+## Quick Start
+
+### Option 1 — Local Development (PostgreSQL + FastAPI + Next.js)
+
+```bash
+git clone https://github.com/auronsta/dellivery-ndr-rescue.git
+cd dellivery-ndr-rescue
+cp .env.example .env
+# Edit .env with DATABASE_URL, TMS_API_KEY, and optional LLM_API_KEY / OPS_API_TOKEN
+
+pip install -r requirements.txt
+npm install
+python3 -m alembic upgrade head
+
+npm test          # Runs pytest -v
+npm run build     # Builds production Next.js UI
+npm start         # Boots FastAPI (:8000) + Next.js (:3000)
+```
+
+### Option 2 — Docker Compose (Recommended Clean Stack)
+
+```bash
+cp .env.example .env
+docker compose up --build -d
+```
+
+- **Ops Console:** `http://localhost:3000/console`
+- **Shipments / Conversations / Analytics / Brand Settings / Help:** `/console/shipments`, `/console/conversations`, `/console/conversations/{id}`, `/console/eval`, `/console/brands`, `/console/help`
+- **Customer Web Chat:** `http://localhost:3000/c/{conversation_id}?t={chat_token}`
+- **Health Check:** `http://localhost:3000/api/health`
+
+### Option 3 — Cloud Deployment (`render.yaml`)
+Connect `https://github.com/auronsta/dellivery-ndr-rescue` as a **Render Blueprint** using [render.yaml](render.yaml) (`numInstances: 1` for background poller safety + managed PostgreSQL 16). Provide `TMS_API_KEY` and `LLM_API_KEY` in the dashboard.
+
+---
+
+## Environment Variables (`.env.example`)
+
+| Variable | Purpose | Default / Example |
+| :--- | :--- | :--- |
+| `DATABASE_URL` | PostgreSQL connection string (`file:./db/ndr.db` SQLite fallback supported) | `postgresql://postgres:postgres@localhost:5432/dellivery_ndr` |
+| `TMS_BASE_URL` | Dellivery TMS Sandbox API root | `https://d2fx6o52qv8n2b.cloudfront.net` |
+| `TMS_API_KEY` | Bearer key minted via `POST /v1/sandbox/tenants` | *(set locally)* |
+| `LLM_PROVIDER` | `openai` (any OpenAI-compatible API) or `local` deterministic mode | `local` |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | Remote model endpoint, key, and model ID | `https://api.openai.com/v1` / `gpt-4o-mini` |
+| `EVAL_HOOKS_ENABLED` | Enables `/api/eval/conversations*` grading hooks (`1` = on, `0` = 404) | `1` |
+| `OPS_API_TOKEN` | Optional operator auth token (`POST /reveal` always fails closed `401` if unset) | *(empty for open incognito demo)* |
+| `SESSION_SECRET` | HMAC signing secret for customer `/c/{id}?t=` capability tokens | *(auto-generated fallback persisted in DB)* |
+| `OPS_ALLOWED_BRANDS` | Optional comma-separated brand RBAC scope for operators | *(all brands)* |
+| `VOICE_WEBHOOK_URL` | Optional telephony webhook (`empty` logs simulated voice timeline events) | *(empty)* |
+| `BACKEND_PORT` / `BACKEND_URL` | Internal FastAPI port & Next.js rewrite target | `8000` / `http://127.0.0.1:8000` |
+
+---
+
+## Mandatory API & Evaluation Contracts
+
+- `POST /api/eval/conversations`  
+  Request: `{"awb": "SHIPMENT_AWB", "tms_api_key": "TMS_KEY"}`  
+  Response: `{"conversation_id": "...", "messages": [{"text": "..."}]}`  
+  Reads the shipment NDR directly from the TMS sandbox with the supplied `tms_api_key`, tags `source='eval'` so live metrics stay clean, and initiates the matching language opener.
+- `POST /api/eval/conversations/{id}/messages`  
+  Request: `{"text": "Customer reply"}`  
+  Response: `{"messages": [{"text": "..."}]}` — blocks until validation and any TMS write-back (including lost-response `GET` verification) complete.
+
+**Pilot Access Policy:** Leaving `OPS_API_TOKEN` unset keeps masked Ops Console routes open for incognito review while **always** denying unauthenticated raw PII access (`POST /api/conversations/{id}/reveal` returns `401`). Setting `OPS_API_TOKEN` protects all operator `GET` and mutation endpoints (`Authorization: Bearer <token>` or `x-ops-token`).
+
+---
+
+## Verification & Evaluation Summary
+
+- **Pytest Regression (`python3 -m pytest -v`):** `94 passed, 1 skipped` (`test_sqlite_to_postgres_full_data_parity` skips cleanly when no legacy local `db/ndr.db` file is present).
+- **Live TMS Sandbox (`python3 scripts/verify_tms_live.py`):** Verified pagination (`150` rows), live pincode serviceability (`560038=True`, `000000=False`), invalid key `401`, and idempotent `reattempt` (`deduped: true`), `address`, `prepaid`, `rto`, and `opt_out`.
+- **G1 Batch Eval (`scripts/eval_harness.py --limit 300 --mode local`):** **`300 / 300 (100.0%)`** across `en` (`94/94`), `hinglish` (`88/88`), `hi` (`69/69`), and `ta` (`49/49`) — `183` rescued, `0` failures, `₹0.00`/rescue in `local` mode (`run_1a2adfde2ef`, `18s`).
+- **Held-Out Multi-Turn AI Eval (`scripts/eval_phase6_ai.py`):** **`60 / 60 (100.0%)`** workflow, policy compliance, and confirmation correctness across 15 adversarial/multilingual scenarios (`0.0%` hallucination).
+- **Docker Compose CI ([docker-verify.yml](.github/workflows/docker-verify.yml)):** Verified passing (`Run 51817566592`) building multi-stage Docker image, booting `postgres:16-alpine` + `app`, applying Alembic `0001_initial_schema`, serving `/`, `/console`, `/api/health`, and completing live CloudFront TMS writes via `/api/eval/*`.
+
+---
+
+## Documentation & Author
+
+- **Core Guides:** [Discovery Note](docs/discovery.md) · [Architecture](ARCHITECTURE.md) · [Evaluation Report](docs/evaluation.md) · [Testing Matrix](docs/testing.md) · [Walkthrough Prep](docs/walkthrough.md)
+- **Author:** **Anurag Kumar Singh** — *AI Forward Deployed Engineer (FDE) & Open Source Developer*  
+- **AI Usage Disclosure:** AI assisted with initial scaffolding, Python/FastAPI + PostgreSQL migration, edge-case triage across multilingual datasets, accessibility polish, and CI configs; all business policies, IST date/Sunday constraints, pincode serviceability verification, `STOP`/abuse ordering, PII masking, and idempotent write-backs are enforced by deterministic, tested Python code.

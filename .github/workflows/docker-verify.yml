@@ -1,0 +1,69 @@
+name: Docker & PostgreSQL Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  docker-compose-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and start Docker Compose stack (PostgreSQL 16 + App)
+        env:
+          SEED_DEMO: "0"
+          EVAL_HOOKS_ENABLED: "1"
+          LLM_PROVIDER: "local"
+        run: |
+          docker compose up --build -d
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:3000/api/health; then
+              echo ""
+              break
+            fi
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:3000/api/health | grep -q '"ok":true'
+
+      - name: Verify Alembic, Frontend, FastAPI Backend & Eval Hooks in Container
+        run: |
+          docker compose exec -T app python3 -m alembic current | grep -q "0001_initial_schema (head)"
+          curl -sf -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3000/ | grep -q "^200$"
+          curl -sf -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3000/console | grep -q "^200$"
+          docker compose exec -T app curl -sf http://127.0.0.1:8000/api/health | grep -q '"ok":true'
+          python3 - <<'PY'
+          import json, urllib.request
+          tms = "https://d2fx6o52qv8n2b.cloudfront.net"
+          base = "http://127.0.0.1:3000"
+          def req(url, body=None, headers=None):
+              hdrs = {"Content-Type": "application/json", **(headers or {})}
+              data = json.dumps(body).encode() if body is not None else None
+              r = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if body is not None else "GET")
+              with urllib.request.urlopen(r, timeout=20) as resp:
+                  return resp.status, json.loads(resp.read().decode())
+          _, ten = req(f"{tms}/v1/sandbox/tenants", {"name": "CI Docker Verify"})
+          key = ten["api_key"]
+          _, ndr = req(f"{tms}/v1/sandbox/ndr", {"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en", "customer_name": "CI Verify"}, {"Authorization": f"Bearer {key}"})
+          s1, e1 = req(f"{base}/api/eval/conversations", {"awb": ndr["awb"], "tms_api_key": key})
+          assert s1 == 200 and e1.get("conversation_id") and e1.get("messages")
+          cid = e1["conversation_id"]
+          req(f"{base}/api/eval/conversations/{cid}/messages", {"text": "Please deliver tomorrow afternoon"})
+          s3, e3 = req(f"{base}/api/eval/conversations/{cid}/messages", {"text": "Yes confirm"})
+          assert s3 == 200 and e3.get("messages")
+          _, snap = req(f"{tms}/v1/shipments/{ndr['awb']}", headers={"Authorization": f"Bearer {key}"})
+          assert snap.get("status") == "REATTEMPT_SCHEDULED", snap
+          print("CI_DOCKER_EVAL_PASS:", ndr["awb"], snap.get("next_attempt"))
+          PY
+
+      - name: Print Compose Logs on Failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Teardown Stack
+        if: always()
+        run: docker compose down -v
