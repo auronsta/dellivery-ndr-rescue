@@ -310,7 +310,7 @@ The multi-stage [Dockerfile](Dockerfile) (`node:22-slim`, `python:3.12-slim`) an
 
 ## Documentation, License & Author
 
-- **Core Guides:** [Discovery Note](docs/discovery.md) · [Architecture](ARCHITECTURE.md) · [Evaluation Report](docs/evaluation.md) · [Testing Matrix](docs/testing.md) · [Phase 14 Release Readiness](docs/phase14_release_readiness.md)
+- **Core Guides:** [Discovery Note](docs/discovery.md) · [Architecture](ARCHITECTURE.md) · [Evaluation Report](docs/evaluation.md) · [Testing Matrix](docs/testing.md) · [Walkthrough Prep](docs/walkthrough.md)
 - **License:** [MIT License](LICENSE)
 - **Author:** **Anurag Kumar Singh** — *AI Forward Deployed Engineer (FDE) & Open Source Developer*  
 - **AI Usage Disclosure:** AI assisted with initial scaffolding, Python/FastAPI + PostgreSQL migration, edge-case triage across multilingual datasets, accessibility polish, and CI configs; all business policies, IST date/Sunday constraints, pincode serviceability verification, `STOP`/abuse ordering, PII masking, and idempotent write-backs are enforced by deterministic, tested Python code.

@@ -16,6 +16,9 @@ graphify-out/
 __pycache__/
 *.pyc
 .pytest_cache/
+.hypothesis/
+playwright-report/
+test-results/
 coverage/
 scratch/
 *.tsbuildinfo
