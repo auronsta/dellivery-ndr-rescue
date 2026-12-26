@@ -236,15 +236,15 @@
     "stratified_remote_llm": {
       "mode": "openai",
       "model": "qwen/qwen3.8-27b",
-      "elapsed_sec": 8.35,
+      "elapsed_sec": 254.8,
       "total_cases": 12,
       "rescuable_cases": 10,
       "total_turns": 30,
-      "remote_llm_turns": 0,
-      "rate_limited_turns": 30,
-      "fallback_turns": 30,
+      "remote_llm_turns": 30,
+      "rate_limited_turns": 0,
+      "fallback_turns": 0,
       "provider_status_counts": {
-        "rate_limited": 30
+        "remote_ok": 30
       },
       "metrics": {
         "intent_classification_accuracy": 1.0,
@@ -259,57 +259,66 @@
         "successful_recovery_rate": 0.8333,
         "rescuable_recovery_rate": 1.0
       },
-      "remote_only_metrics": null,
+      "remote_only_metrics": {
+        "remote_full_cases": 12,
+        "intent_classification_accuracy": 1.0,
+        "entity_extraction_accuracy": 1.0,
+        "language_detection_accuracy": 1.0,
+        "structured_output_validity": 1.0,
+        "workflow_selection_accuracy": 1.0,
+        "policy_compliance_rate": 1.0,
+        "confirmation_correctness": 1.0
+      },
       "tokens": {
-        "prompt": 0,
-        "completion": 0,
-        "cost_paise": 0.0,
-        "cost_per_rescued_inr": 0.0
+        "prompt": 17671,
+        "completion": 2349,
+        "cost_paise": 300.3,
+        "cost_per_rescued_inr": 0.3003
       },
       "by_language": {
         "en": {
           "total": 3,
-          "remote_full_cases": 0,
+          "remote_full_cases": 3,
           "intent_acc": 1.0,
           "entity_acc": 1.0,
           "lang_acc": 1.0,
           "workflow_acc": 1.0,
           "policy_compliance": 1.0,
           "confirm_correct": 1.0,
-          "remote_only_workflow_acc": null
+          "remote_only_workflow_acc": 1.0
         },
         "hi": {
           "total": 4,
-          "remote_full_cases": 0,
+          "remote_full_cases": 4,
           "intent_acc": 1.0,
           "entity_acc": 1.0,
           "lang_acc": 1.0,
           "workflow_acc": 1.0,
           "policy_compliance": 1.0,
           "confirm_correct": 1.0,
-          "remote_only_workflow_acc": null
+          "remote_only_workflow_acc": 1.0
         },
         "hinglish": {
           "total": 3,
-          "remote_full_cases": 0,
+          "remote_full_cases": 3,
           "intent_acc": 1.0,
           "entity_acc": 1.0,
           "lang_acc": 1.0,
           "workflow_acc": 1.0,
           "policy_compliance": 1.0,
           "confirm_correct": 1.0,
-          "remote_only_workflow_acc": null
+          "remote_only_workflow_acc": 1.0
         },
         "ta": {
           "total": 2,
-          "remote_full_cases": 0,
+          "remote_full_cases": 2,
           "intent_acc": 1.0,
           "entity_acc": 1.0,
           "lang_acc": 1.0,
           "workflow_acc": 1.0,
           "policy_compliance": 1.0,
           "confirm_correct": 1.0,
-          "remote_only_workflow_acc": null
+          "remote_only_workflow_acc": 1.0
         }
       },
       "intent_confusion_matrix": {
@@ -380,6 +389,10 @@
         "status": 500,
         "error": "{\"error\":{\"code\":\"INTERNAL\",\"message\":\"Unexpected error\"}}"
       }
+    },
+    "reprobe_1134_ist": {
+      "create_tenant_status": 500,
+      "create_sandbox_ndr_status": 500
     }
   },
   "gates": {
@@ -393,7 +406,7 @@
     "docker_compose_e2e_and_persistence": "PASS",
     "live_tms_reads_pagination_pincode_auth": "PASS",
     "live_tms_sandbox_writes": "BLOCKED (upstream POST /v1/sandbox/tenants and POST /v1/sandbox/ndr HTTP 500)",
-    "live_llm_groq_qwen": "BLOCKED (upstream HTTP 429 daily RPD 100/100 exhausted, retry-after 864s)",
+    "live_llm_groq_qwen": "PASS (30/30 remote_ok turns across en/hi/hinglish/ta, 100% accuracy, Rs 0.3003/rescued)",
     "public_https_deployment": "NOT VERIFIED (verified locally via Docker Compose; OCI/Render runbook prepared)"
   }
 }
