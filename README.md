@@ -285,7 +285,14 @@ The multi-stage [Dockerfile](Dockerfile) (`node:22-slim`, `python:3.12-slim`) an
   Request: `{"text": "Customer reply"}`  
   Response: `{"messages": [{"text": "..."}]}` — blocks until validation and any TMS write-back (including lost-response `GET` verification) complete.
 
-**Pilot Access Policy:** Leaving `OPS_API_TOKEN` unset keeps masked Ops Console routes open for incognito review while **always** denying unauthenticated raw PII access (`POST /api/conversations/{id}/reveal` returns `401`). Setting `OPS_API_TOKEN` protects all operator `GET` and mutation endpoints (`Authorization: Bearer <token>` or `x-ops-token`).
+**Test Logins & Pilot Access Modes:**
+
+| Access Surface | Mode / Credentials | Behavior in Incognito Browser |
+| :--- | :--- | :--- |
+| **Ops Console (`/console`) — Pilot Demo (Default)** | No login required when `OPS_API_TOKEN` is unset | Opens directly in incognito with masked customer PII; raw PII unlock (`POST /api/conversations/{id}/reveal`) stays fail-closed (`401`). |
+| **Ops Console (`/console`) — Authenticated Operator** | Set `OPS_API_TOKEN=<your-secret>` in `.env` and sign in via the Console token modal (or `Authorization: Bearer <OPS_API_TOKEN>` / `x-ops-token` header) | Required for all operator routes, brand RBAC (`OPS_ALLOWED_BRANDS`), and audited raw PII reveal. |
+| **Customer Web Chat (`/c/{id}?t=...`)** | HMAC-signed per-conversation URL token generated cleanly per conversation | No account login needed; scoped strictly to that single conversation `id`. |
+| **Automated Evaluation API (`/api/eval/*`)** | Request-level `{"awb": "...", "tms_api_key": "..."}` | Stateless per-tenant TMS credentials validated on each call. |
 
 ---
 
@@ -312,5 +319,10 @@ The multi-stage [Dockerfile](Dockerfile) (`node:22-slim`, `python:3.12-slim`) an
 
 - **Core Guides:** [Discovery Note](docs/discovery.md) · [Architecture](ARCHITECTURE.md) · [Evaluation Report](docs/evaluation.md) · [Testing Matrix](docs/testing.md) · [Walkthrough Prep](docs/walkthrough.md)
 - **License:** [MIT License](LICENSE)
-- **Author:** **Anurag Kumar Singh** — *AI Forward Deployed Engineer (FDE) & Open Source Developer*  
-- **AI Usage Disclosure:** AI assisted with initial scaffolding, Python/FastAPI + PostgreSQL migration, edge-case triage across multilingual datasets, accessibility polish, and CI configs; all business policies, IST date/Sunday constraints, pincode serviceability verification, `STOP`/abuse ordering, PII masking, and idempotent write-backs are enforced by deterministic, tested Python code.
+### Author & AI Usage Log
+
+- **Author:** **Anurag Kumar Singh** — *AI Forward Deployed Engineer (FDE) & Open Source Developer*
+- **AI Usage Log:**
+  - *Initial scaffolding & UI implementation:* Next.js 16 App Router pages, WCAG accessibility controls, and 4-language UI dictionary (`en`, `hi`, `hinglish`, `ta`).
+  - *Backend & database migration:* FastAPI orchestrator, SQLAlchemy 2.0 14-table models, Alembic `0001_initial_schema` & `0002_tenant_isolation` composite multi-tenant isolation, and PostgreSQL/SQLite persistence.
+  - *Adversarial hardening & verification:* Test-suite authoring, edge-case triage across multilingual datasets, `Retry-After`/quota fail-fast LLM guardrails, and Docker Compose/CI workflows. All business policies, IST date/Sunday constraints, pincode serviceability verification, `STOP`/abuse ordering, PII masking, and idempotent write-backs are enforced deterministically and verified in Python tests.

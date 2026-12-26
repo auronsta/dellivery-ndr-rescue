@@ -46,8 +46,8 @@ flowchart LR
 5. **Idempotent Write-Back with Multi-Process Locking & Lost-Response Recovery.**  
    - `backend/agent/agent.py` serializes conversation state transitions across threads/processes using `asyncio.Lock` + database-backed `db_locks`.
    - `backend/db.py` supports PostgreSQL (`psycopg` v3 connection pooling with `pool_pre_ping=True`, transactions + nested savepoints) and SQLite fallback (`PRAGMA busy_timeout=5000`, `WAL`, `foreign_keys=ON`, `BEGIN IMMEDIATE`).
-   - `backend/models.py` and `alembic/versions/0001_initial_schema.py` define the 14-table relational schema consistently across both dialects.
-   - Before dispatching any TMS mutation, `backend/tms/write_service.py` records `idem-{awb}-{action}-{sha256(payload)[:16]}` and verifies via `GET /v1/shipments/{awb}` on retryable failures before marking `unknown`.
+   - `backend/models.py` and Alembic migrations (`0001_initial_schema.py`, `0002_tenant_isolation.py`) define the 14-table relational schema consistently across both dialects, with composite tenant isolation (`(tenant_key_hash, awb)` and `(tenant_key_hash, ndr_id)`).
+   - Before dispatching any TMS mutation, `backend/tms/write_service.py` records `idem-{tenant_hash}-{awb}-{action}-{sha256(payload)[:16]}` (falling back to `idem-{awb}-{action}-...` when unscoped) and verifies via `GET /v1/shipments/{awb}` on retryable failures before marking `unknown`.
 
 6. **Strict PII & Access Control Boundary.**  
    - `redact_for_llm()` masks phones, emails, pincodes, house numbers, and known names before any prompt leaves the server.
@@ -59,9 +59,9 @@ flowchart LR
 
 ## 3. Data Model (PostgreSQL / SQLAlchemy + Alembic, SQLite Rollback Compatible)
 
-- `shipments` — latest TMS snapshot per AWB (`status`, `payment_mode`, `cod_amount`, address, customer fields, `opted_out`, `next_attempt_*`).
-- `ndr_events` — ingested NDR records (`ndr_id`, `awb`, `reason_code`, `attempt_no`, `attempted_at`, `raw`).
-- `conversations` — active/resolved chat state (`status`, `language`, `source`, `pending_json`, `outcome_action`, `outcome_json`, `takeover_by`, `reminder_count`, LLM token & cost counters).
+- `shipments` — latest TMS snapshot per `(tenant_key_hash, awb)` (`status`, `payment_mode`, `cod_amount`, address, customer fields, `opted_out`, `next_attempt_*`).
+- `ndr_events` — ingested NDR records per `(tenant_key_hash, ndr_id)` (`awb`, `reason_code`, `attempt_no`, `attempted_at`, `raw`).
+- `conversations` — tenant-scoped active/resolved chat state (`tenant_key_hash`, `status`, `language`, `source`, `pending_json`, `outcome_action`, `outcome_json`, `takeover_by`, `reminder_count`, LLM token & cost counters).
 - `messages` — raw `text` + `masked_text` per turn (`sender`, `kind`, `meta`).
 - `writes` — idempotent TMS write ledger (`idempotency_key` UNIQUE, `action`, `payload`, `status`: `pending|success|unknown|failed`, `attempts`, `last_error`).
 - `timeline` — append-only per-shipment audit trail (`event`, `detail`, `source`, `at`).
