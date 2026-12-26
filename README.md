@@ -1,7 +1,8 @@
 # Dellivery NDR Rescue
 
 > **AI-powered COD Delivery Recovery Platform & Multilingual Operations Console**  
-> Built by **Anurag Kumar Singh** — *AI FDE Engineer & Open Source Developer*
+> Built by **Anurag Kumar Singh** — *AI FDE Engineer & Open Source Developer*  
+> **Live Deployment (Incognito-Ready):** https://dellivery-ndr-rescue-jqd9.onrender.com · [Operations Console](https://dellivery-ndr-rescue-jqd9.onrender.com/console)
 
 Dellivery ships cash-on-delivery (COD) orders for ~2,000 D2C brands, where **18% of COD shipments fail on the first attempt** (NDR) and turning a failure into a Return-to-Origin (RTO) costs **₹150–₹200**. **Dellivery NDR Rescue** ingests live NDR feeds and webhooks from Dellivery's Transport Management System (TMS), engages customers asynchronously in **English, Hinglish, Hindi, and Tamil**, enforces deterministic delivery/pincode/safety rules before confirmation, writes verified outcomes back to the TMS **idempotently**, and provides an accessible real-time Operations Console with audited human takeover.
 
