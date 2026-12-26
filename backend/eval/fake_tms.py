@@ -35,7 +35,7 @@ class FakeTms:
         return dict(self._ensure(awb))
 
     async def get_ndr_by_awb(self, awb: str) -> dict[str, Any]:
-        return {"awb": awb, "brand": "EvalBrand", "reason_code": "CUSTOMER_NOT_REACHABLE", "customer": {}, "address": self._ensure(awb)["address"]}
+        return {"ndr_id": f"NDR-{awb}", "awb": awb, "brand": "EvalBrand", "reason_code": "CUSTOMER_NOT_REACHABLE", "customer": {}, "address": self._ensure(awb)["address"]}
 
     async def reattempt(self, awb: str, payload: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
         s = self._ensure(awb)

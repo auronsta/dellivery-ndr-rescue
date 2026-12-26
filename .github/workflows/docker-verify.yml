@@ -32,7 +32,7 @@ jobs:
 
       - name: Verify Alembic, Frontend, FastAPI Backend & Eval Hooks in Container
         run: |
-          docker compose exec -T app python3 -m alembic current | grep -q "0001_initial_schema (head)"
+          docker compose exec -T app python3 -m alembic current | grep -q "(head)"
           curl -sf -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3000/ | grep -q "^200$"
           curl -sf -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3000/console | grep -q "^200$"
           docker compose exec -T app curl -sf http://127.0.0.1:8000/api/health | grep -q '"ok":true'

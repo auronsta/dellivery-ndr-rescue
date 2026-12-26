@@ -20,10 +20,13 @@ MAX_CUSTOMER_MESSAGE_LEN = 2000
 INBOUND_RATE_LIMIT = 20
 INBOUND_RATE_WINDOW_SEC = 60.0
 
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u200B-\u200F\u202A-\u202E\u2060\uFEFF]")
+_UNICODE_WS_RE = re.compile(r"[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]")
 _DSN_SECRET_RE = re.compile(r"(?:postgresql(?:\+\w+)?|postgres|redis|https?)://[^\s:@]+:[^\s@]+@[^\s\"']+", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"\b(?:gsk_[A-Za-z0-9_]+|sk-[A-Za-z0-9_\-]{10,}|Bearer\s+[A-Za-z0-9._\-]{6,})", re.IGNORECASE)
+_EMAIL_ERR_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 _PHONE_ERR_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?[6-9]\d{9}(?!\d)")
+_CARD_ERR_RE = re.compile(r"(?<!\d)(?:\d{4}[\s-]?){3}\d{1,7}(?!\d)")
 _rate_buckets: dict[str, list[float]] = {}
 
 
@@ -31,6 +34,8 @@ def sanitize_error_text(message: str | None) -> str:
     txt = str(message or "")
     txt = _DSN_SECRET_RE.sub("[REDACTED_URI]", txt)
     txt = _TOKEN_RE.sub("[REDACTED_TOKEN]", txt)
+    txt = _EMAIL_ERR_RE.sub("[REDACTED_EMAIL]", txt)
+    txt = _CARD_ERR_RE.sub("[REDACTED_CARD]", txt)
     txt = _PHONE_ERR_RE.sub("[REDACTED_PHONE]", txt)
     return txt
 
@@ -129,7 +134,9 @@ def check_brand_access(brand: str | None) -> JSONResponse | None:
 def sanitize_customer_message(raw: Any) -> tuple[str | None, JSONResponse | None]:
     if raw is None:
         return None, error_response("text is required", 400)
-    cleaned = _CONTROL_RE.sub("", str(raw))
+    if not isinstance(raw, str):
+        return None, error_response("text must be a string", 400)
+    cleaned = _UNICODE_WS_RE.sub(" ", _CONTROL_RE.sub("", raw))
     if not cleaned.strip():
         return None, error_response("text is required", 400)
     if len(cleaned) > MAX_CUSTOMER_MESSAGE_LEN:

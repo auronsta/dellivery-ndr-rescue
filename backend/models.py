@@ -5,6 +5,7 @@ from __future__ import annotations
 from sqlalchemy import (
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -21,6 +22,7 @@ class Base(DeclarativeBase):
 class Shipment(Base):
     __tablename__ = "shipments"
 
+    tenant_key_hash: Mapped[str] = mapped_column(String(64), primary_key=True, server_default=text("'default'"))
     awb: Mapped[str] = mapped_column(String(128), primary_key=True)
     brand: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -47,8 +49,9 @@ class Shipment(Base):
 class NdrEvent(Base):
     __tablename__ = "ndr_events"
 
+    tenant_key_hash: Mapped[str] = mapped_column(String(64), primary_key=True, server_default=text("'default'"))
     ndr_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    awb: Mapped[str] = mapped_column(String(128), ForeignKey("shipments.awb", ondelete="CASCADE"), nullable=False)
+    awb: Mapped[str] = mapped_column(String(128), nullable=False)
     reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
     courier_remark: Mapped[str | None] = mapped_column(Text, nullable=True)
     attempt_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -59,7 +62,14 @@ class NdrEvent(Base):
     shipment: Mapped["Shipment"] = relationship(back_populates="ndr_events")
 
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_key_hash", "awb"],
+            ["shipments.tenant_key_hash", "shipments.awb"],
+            name="fk_ndr_shipment_tenant",
+            ondelete="CASCADE",
+        ),
         Index("idx_ndr_awb", "awb"),
+        Index("idx_ndr_tenant_awb", "tenant_key_hash", "awb"),
         Index("idx_ndr_attempted", "attempted_at"),
     )
 
@@ -68,7 +78,8 @@ class Conversation(Base):
     __tablename__ = "conversations"
 
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    awb: Mapped[str] = mapped_column(String(128), ForeignKey("shipments.awb", ondelete="CASCADE"), nullable=False)
+    tenant_key_hash: Mapped[str] = mapped_column(String(64), nullable=False, server_default=text("'default'"))
+    awb: Mapped[str] = mapped_column(String(128), nullable=False)
     ndr_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     brand: Mapped[str | None] = mapped_column(String(128), nullable=True)
     reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -100,6 +111,12 @@ class Conversation(Base):
     messages: Mapped[list["Message"]] = relationship(back_populates="conversation", cascade="all, delete-orphan")
 
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_key_hash", "awb"],
+            ["shipments.tenant_key_hash", "shipments.awb"],
+            name="fk_conv_shipment_tenant",
+            ondelete="CASCADE",
+        ),
         Index("idx_conv_status", "status"),
         Index("idx_conv_awb", "awb"),
         Index("idx_conv_started", "started_at"),
@@ -140,6 +157,7 @@ class WriteLedger(Base):
 
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    tenant_key_hash: Mapped[str] = mapped_column(String(64), nullable=False, server_default=text("'default'"))
     awb: Mapped[str] = mapped_column(String(128), nullable=False)
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     payload: Mapped[str] = mapped_column(Text, nullable=False)
@@ -153,6 +171,7 @@ class WriteLedger(Base):
 
     __table_args__ = (
         Index("idx_writes_awb", "awb"),
+        Index("idx_writes_tenant_awb", "tenant_key_hash", "awb"),
         Index("idx_writes_status", "status"),
     )
 
@@ -161,6 +180,7 @@ class TimelineEvent(Base):
     __tablename__ = "timeline"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_key_hash: Mapped[str] = mapped_column(String(64), nullable=False, server_default=text("'default'"))
     awb: Mapped[str] = mapped_column(String(128), nullable=False)
     conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     event: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -168,7 +188,10 @@ class TimelineEvent(Base):
     source: Mapped[str] = mapped_column(String(64), nullable=False, server_default=text("'agent'"))
     at: Mapped[str] = mapped_column(String(64), nullable=False)
 
-    __table_args__ = (Index("idx_tl_awb", "awb", "at"),)
+    __table_args__ = (
+        Index("idx_tl_awb", "awb", "at"),
+        Index("idx_tl_tenant_awb", "tenant_key_hash", "awb", "at"),
+    )
 
 
 class BrandConfig(Base):

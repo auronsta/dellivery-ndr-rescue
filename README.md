@@ -145,7 +145,7 @@ flowchart TD
 | :--- | :--- |
 | **Frontend** | Next.js `16.5.3` (App Router), React `19.3.1`, Tailwind CSS `4.3.5` (`@tailwindcss/postcss`), JS/TS |
 | **Backend API & Workers** | Python, FastAPI, Uvicorn, Pydantic, HTTPX (async TMS & LLM client), in-process FastAPI lifespan `asyncio` jobs (`backend/jobs.py`) with `db_locks` |
-| **Database & Migrations** | PostgreSQL `16` (`psycopg[binary]`), SQLAlchemy `2.0+`, Alembic (`0001_initial_schema`), with SQLite (`WAL` + `BEGIN IMMEDIATE`) fallback |
+| **Database & Migrations** | PostgreSQL `16` (`psycopg[binary]`), SQLAlchemy `2.0+`, Alembic (`0001_initial_schema`, `0002_tenant_isolation`), with SQLite (`WAL` + `BEGIN IMMEDIATE`) fallback |
 | **AI Inference** | Configurable OpenAI-compatible provider (`LLM_PROVIDER=openai` e.g. OpenAI/Groq) + zero-cost deterministic fallback (`LLM_PROVIDER=local`) |
 | **Testing & CI** | Pytest (`tests/`), `backend/eval/fake_tms.py`, GitHub Actions Docker Compose CI (`.github/workflows/docker-verify.yml`) |
 | **Packaging & Deployment** | Multi-stage `Dockerfile` (`node:22-slim` -> `python:3.12-slim`), `docker-compose.yml`, Render Blueprint (`render.yaml`) |
@@ -156,7 +156,7 @@ flowchart TD
 
 ```text
 .
-├── alembic/                 # Alembic migration environment + 0001_initial_schema.py
+├── alembic/                 # Alembic migration environment + 0001_initial_schema & 0002_tenant_isolation
 ├── backend/
 │   ├── agent/               # agent.py (orchestrator), extract.py, policy.py, templates.py
 │   ├── eval/                # fake_tms.py + 300-sample batch runner (run.py)
@@ -291,16 +291,26 @@ The multi-stage [Dockerfile](Dockerfile) (`node:22-slim`, `python:3.12-slim`) an
 
 ## Verification & Evaluation Summary
 
-- **Pytest Regression (`python3 -m pytest -v`):** `94 passed, 1 skipped` (`test_sqlite_to_postgres_full_data_parity` skips cleanly when no legacy local `db/ndr.db` file is present).
-- **Live TMS Sandbox (`python3 scripts/verify_tms_live.py`):** Verified pagination (`150` rows), live pincode serviceability (`560038=True`, `000000=False`), invalid key `401`, and idempotent `reattempt` (`deduped: true`), `address`, `prepaid`, `rto`, and `opt_out`.
-- **G1 Batch Eval (`scripts/eval_harness.py --limit 300 --mode local`):** **`300 / 300 (100.0%)`** across `en` (`94/94`), `hinglish` (`88/88`), `hi` (`69/69`), and `ta` (`49/49`) — `183` rescued, `0` failures, `₹0.00`/rescue in `local` mode (`run_1a2adfde2ef`, `18s`).
-- **Held-Out Multi-Turn AI Eval (`scripts/eval_phase6_ai.py`):** **`60 / 60 (100.0%)`** workflow, policy compliance, and confirmation correctness across 15 adversarial/multilingual scenarios (`0.0%` hallucination).
-- **Docker Compose CI ([docker-verify.yml](.github/workflows/docker-verify.yml)):** Verified passing (`Run 51817566592`) building multi-stage Docker image, booting `postgres:16-alpine` + `app`, applying Alembic `0001_initial_schema`, serving `/`, `/console`, `/api/health`, and completing live CloudFront TMS writes via `/api/eval/*`.
+- **Pytest Regression (`python3 -m pytest -v` with PostgreSQL 16):** **`190 passed, 1 skipped, 0 failed`** (includes `96` hidden adversarial tests, `12/12` Playwright console workflows, multi-tenant composite `(tenant_key_hash, awb)` isolation, security/PII redaction, and `Retry-After` fail-fast tests; `test_sqlite_to_postgres_full_data_parity` skips cleanly when no legacy local `db/ndr.db` snapshot exists).
+- **TMS Sandbox Status:**
+  - **Live Reads / Pagination / Pincode / Invalid-Key Auth (`401`):** Verified **PASS** against `https://d2fx6o52qv8n2b.cloudfront.net` (`total=2000` open NDRs, `560038` serviceable, `000000` unserviceable).
+  - **Live Sandbox Writes (`POST /v1/sandbox/tenants`, `POST /v1/sandbox/ndr`):** **BLOCKED** as of Phase 14 verification due to upstream `HTTP 500 INTERNAL` on the hosted CloudFront sandbox; all 5 mutation paths (`reattempt`, `address_update`, `prepaid`, `rto`, `opt_out`), idempotency keys, `30 req/min` throttling, `429 Retry-After`, and lost-response `GET` reconciliation pass under fault-injected/deterministic tests (`test_phase5_tms_integration.py`, `test_tms_failures.py`, `test_idempotency.py`).
+- **Live LLM Provider (`groq` `qwen/qwen3.8-27b`):** **BLOCKED** on the configured key's daily RPD cap (`100/100` exhausted, `HTTP 429`, `x-should-retry: false`, `retry-after: 864s`); [llm.py](file:///Users/anurag/Desktop/Delivery%20NDR%20Rescue/backend/llm.py) fail-fast quota fallback and telemetry passed (`0` remote turns falsely counted; `30/30` stratified turns handled accurately via deterministic multilingual fallback).
+- **G1 Batch Eval (`scripts/eval_harness.py --limit 300 --mode local`):** **`300 / 300 (100.0%)`** across `en`, `hinglish`, `hi`, and `ta` — **`183` rescued**, `0` failures, `₹0.00`/rescue in `local` mode (`run_1a2b0ed77e4`).
+- **Held-Out Multi-Turn AI Eval (`scripts/eval_phase6_ai.py --mode local`):** **`60 / 60 (100.0%)`** workflow, policy compliance, and confirmation correctness across `en`, `hi`, `hinglish`, and `ta` (`0.0%` hallucination; **`28 / 28 = 100.0%`** rescue-eligible recovery, **`28 / 60 = 46.67%`** all-case recovery including intentional RTO/STOP/abuse cases).
+- **Local Docker Compose E2E (`docker compose up --build -d`):** Verified `10/10` production stack checks including `0002_tenant_isolation (head)`, Next.js `:3000` -> FastAPI `:8000` proxy, `/api/eval/*`, and PostgreSQL persistence across `docker compose restart app`. CI workflow ([docker-verify.yml](.github/workflows/docker-verify.yml)) validates fresh builds on push.
+
+### Known Limitations
+
+- Upstream Dellivery sandbox provisioning/factory endpoints (`POST /v1/sandbox/tenants` and `POST /v1/sandbox/ndr`) intermittently return `HTTP 500`, blocking fresh live mutation creation until restored.
+- Live Groq `qwen/qwen3.8-27b` inference is bounded by daily free-tier RPD quotas (`100 RPD`); deterministic fallback preserves conversation accuracy cleanly under quota exhaustion.
+- Public cloud HTTPS deployment requires provisioning a host (e.g. OCI Free Tier / Render) with `SITE_ADDRESS` and valid `TMS_API_KEY` / `LLM_API_KEY`.
 
 ---
 
-## Documentation & Author
+## Documentation, License & Author
 
-- **Core Guides:** [Discovery Note](docs/discovery.md) · [Architecture](ARCHITECTURE.md) · [Evaluation Report](docs/evaluation.md) · [Testing Matrix](docs/testing.md) · [Walkthrough Prep](docs/walkthrough.md)
+- **Core Guides:** [Discovery Note](docs/discovery.md) · [Architecture](ARCHITECTURE.md) · [Evaluation Report](docs/evaluation.md) · [Testing Matrix](docs/testing.md) · [Phase 14 Release Readiness](docs/phase14_release_readiness.md)
+- **License:** [MIT License](LICENSE)
 - **Author:** **Anurag Kumar Singh** — *AI Forward Deployed Engineer (FDE) & Open Source Developer*  
 - **AI Usage Disclosure:** AI assisted with initial scaffolding, Python/FastAPI + PostgreSQL migration, edge-case triage across multilingual datasets, accessibility polish, and CI configs; all business policies, IST date/Sunday constraints, pincode serviceability verification, `STOP`/abuse ordering, PII masking, and idempotent write-backs are enforced by deterministic, tested Python code.

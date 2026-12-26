@@ -54,7 +54,7 @@ const TL_LABELS = {
 export default function ConversationDetailPage() {
   const { id } = useParams();
   const { lang, t } = usePrefs();
-  const { data, reload, loading } = useApi(`/api/conversations/${id}`, 5000);
+  const { data, reload, loading, error } = useApi(`/api/conversations/${id}`, 5000);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [pii, setPii] = useState(null);
@@ -127,8 +127,14 @@ export default function ConversationDetailPage() {
         )}
       </div>
 
+      {error && (
+        <div className="notice error" role="alert" style={{ marginBottom: 14 }}>
+          {t('errorBanner')} ({error})
+        </div>
+      )}
+
       {!conv && loading && <div className="empty">{t('loadingData')}</div>}
-      {!conv && !loading && (
+      {!conv && !loading && !error && (
         <div className="empty">
           {t('emptyConversations')} <Link href="/console" style={{ color: 'var(--blue)', textDecoration: 'underline' }}>{t('backToOverview')}</Link>
         </div>

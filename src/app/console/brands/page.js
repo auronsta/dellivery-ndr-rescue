@@ -14,7 +14,7 @@ const ALL_LANGUAGES = [
 
 export default function BrandsPage() {
   const { t } = usePrefs();
-  const { data, reload } = useApi('/api/brands', 10000);
+  const { data, error, reload } = useApi('/api/brands', 10000);
   const [drafts, setDrafts] = useState({});
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useToast();
@@ -58,6 +58,12 @@ export default function BrandsPage() {
           <p className="page-sub">{t('settingsSub')}</p>
         </div>
       </div>
+
+      {error && (
+        <div className="notice error" role="alert" style={{ marginBottom: 14 }}>
+          {t('errorBanner')} ({error})
+        </div>
+      )}
 
       <div className="panel">
         <div className="panel-head">

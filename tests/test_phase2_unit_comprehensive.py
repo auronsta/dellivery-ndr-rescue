@@ -232,7 +232,8 @@ def test_pincode_retry_uncertain_fallback(tmp_path):
 
     agent = Agent(db_path=str(tmp_path / "pin.db"), client_factory=lambda _k: FlakyPinClient())
     res = asyncio.run(agent.check_pincode(FlakyPinClient(), "560038"))
-    assert res["serviceable"] is True and res["uncertain"] is True
+    # Phase 12 hardening: TMS verification failure must fail closed rather than claiming serviceability.
+    assert res["serviceable"] is False and res["unverified"] is True
 
 
 # ---------------------------------------------------------------------------

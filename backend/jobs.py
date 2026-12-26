@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
+import secrets
 from typing import Any
 
 from backend.agent.agent import Agent
 from backend.config import config
-from backend.db import get_ndr, list_conversations, meta_get, meta_set, upsert_ndr, upsert_shipment_from_ndr
+from backend.db import acquire_db_lock, get_ndr, list_conversations, meta_get, meta_set, release_db_lock, tenant_scope, upsert_ndr, upsert_shipment_from_ndr
 from backend.time_utils import now_iso
 from backend.tms.write_service import retry_unknown_writes
 
@@ -40,13 +42,14 @@ async def initial_ingest(agent: Agent) -> None:
     if meta_get("ingested_at"):
         logger.info("already_ingested")
         return
+    tkh = tenant_scope(config.tms_api_key)
     client = agent.client(config.tms_api_key)
     rows = await client.get_all_ndrs(status="open")
     for ndr in rows:
         if not ndr.get("awb"):
             continue
-        upsert_shipment_from_ndr(ndr)
-        upsert_ndr(ndr)
+        upsert_shipment_from_ndr(ndr, tenant_key_hash=tkh)
+        upsert_ndr(ndr, tenant_key_hash=tkh)
     _state["ingested"] = len(rows)
     meta_set("ingested_at", now_iso())
     logger.info("ingest_complete count=%s", len(rows))
@@ -67,8 +70,12 @@ async def initial_ingest(agent: Agent) -> None:
 async def poll_once(agent: Agent) -> dict[str, int]:
     if not config.tms_api_key or _state["polling"]:
         return {"fetched": 0, "started": 0}
+    owner = f"poll_{os.getpid()}_{secrets.token_hex(3)}"
+    if not acquire_db_lock("jobs:poll_once", owner, 30000):
+        return {"fetched": 0, "started": 0}
     _state["polling"] = True
     try:
+        tkh = tenant_scope(config.tms_api_key)
         client = agent.client(config.tms_api_key)
         first = await client.get_ndr_page(page=1, per_page=50, status="open")
         rows = list(first.get("data") or []) if isinstance(first, dict) else []
@@ -81,9 +88,9 @@ async def poll_once(agent: Agent) -> dict[str, int]:
         unique = {r["ndr_id"]: r for r in rows if isinstance(r, dict) and r.get("ndr_id")}
         started = 0
         for ndr in unique.values():
-            existed = get_ndr(ndr["ndr_id"]) is not None
-            upsert_shipment_from_ndr(ndr)
-            upsert_ndr(ndr)
+            existed = get_ndr(ndr["ndr_id"], tenant_key_hash=tkh) is not None
+            upsert_shipment_from_ndr(ndr, tenant_key_hash=tkh)
+            upsert_ndr(ndr, tenant_key_hash=tkh)
             if not existed and config.auto_start_new:
                 try:
                     await agent.start_conversation(awb=ndr["awb"], tms_key=config.tms_api_key, ndr=ndr, source="poll")
@@ -96,10 +103,11 @@ async def poll_once(agent: Agent) -> dict[str, int]:
         return {"fetched": len(unique), "started": started}
     finally:
         _state["polling"] = False
+        release_db_lock("jobs:poll_once", owner)
 
 
 async def reminder_sweep(agent: Agent) -> dict[str, int]:
-    opened = list_conversations(status="outreach,awaiting,needs_input,pending_confirm", limit=500)
+    opened = list_conversations(status="outreach,awaiting,needs_input,pending_confirm", limit=5000)
     reminders = 0
     handoffs = 0
     for conv in opened:

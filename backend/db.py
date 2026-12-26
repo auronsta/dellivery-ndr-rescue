@@ -32,6 +32,14 @@ def key_hash(api_key: str | None) -> str:
     return hashlib.sha256(str(api_key or "").encode("utf-8")).hexdigest()[:32]
 
 
+def tenant_scope(tms_key: str | None = None, *, tenant_key_hash: str | None = None) -> str:
+    if tenant_key_hash:
+        return str(tenant_key_hash)
+    if tms_key:
+        return key_hash(tms_key)
+    return "default"
+
+
 def uid(prefix: str = "") -> str:
     global _last_uid_ns
     with _uid_lock:
@@ -94,7 +102,7 @@ def _apply_sqlite_legacy_migrations(conn: Connection) -> None:
 
 def _record_migrations(conn: Connection) -> None:
     ts = now_iso()
-    for ver in ("001_initial", "002_phase3_constraints", "003_db_locks", "004_conv_source", "005_python_backend", "006_postgresql_sqlalchemy"):
+    for ver in ("001_initial", "002_phase3_constraints", "003_db_locks", "004_conv_source", "005_python_backend", "006_postgresql_sqlalchemy", "007_tenant_isolation"):
         conn.execute(
             sql_text("INSERT INTO schema_migrations (version, applied_at) VALUES (:v, :at) ON CONFLICT(version) DO NOTHING"),
             {"v": ver, "at": ts},
@@ -291,19 +299,34 @@ def meta_set(key: str, value: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def upsert_shipment_from_ndr(ndr: dict[str, Any]) -> None:
+def upsert_shipment_from_ndr(ndr: dict[str, Any], *, tenant_key_hash: str | None = None) -> None:
+    awb = ndr.get("awb")
+    if not awb:
+        return
+    tkh = tenant_scope(tenant_key_hash=tenant_key_hash)
+    # Guard against out-of-order stale webhooks overwriting newer shipment state/attempts within this tenant
+    existing = get_shipment(awb, tenant_key_hash=tkh)
+    if existing:
+        if existing.get("status") not in (None, "", "NDR"):
+            return
+        latest = get_latest_ndr_for_awb(awb, tenant_key_hash=tkh)
+        inc_at = str(ndr.get("attempted_at") or "")
+        cur_at = str((latest or {}).get("attempted_at") or "")
+        if inc_at and cur_at and inc_at < cur_at:
+            return
+
     now_s = now_iso()
-    addr = ndr.get("address") or {}
-    cust = ndr.get("customer") or {}
+    addr = ndr.get("address") if isinstance(ndr.get("address"), dict) else {}
+    cust = ndr.get("customer") if isinstance(ndr.get("customer"), dict) else {}
     with _conn_ctx() as conn:
         conn.execute(
             sql_text(
                 """
-                INSERT INTO shipments (awb, brand, status, payment_mode, cod_amount, address_line1, address_landmark,
+                INSERT INTO shipments (tenant_key_hash, awb, brand, status, payment_mode, cod_amount, address_line1, address_landmark,
                    address_city, address_pincode, customer_name, customer_phone, preferred_language, opted_out,
                    next_attempt_date, next_attempt_slot, raw, first_seen_at, updated_at)
-                VALUES (:awb, :brand, 'NDR', :pm, :cod, :l1, :lm, :city, :pin, :cname, :cphone, :plang, :opted_out, NULL, NULL, :raw, :now_s, :now_s)
-                ON CONFLICT(awb) DO UPDATE SET
+                VALUES (:tkh, :awb, :brand, 'NDR', :pm, :cod, :l1, :lm, :city, :pin, :cname, :cphone, :plang, :opted_out, NULL, NULL, :raw, :now_s, :now_s)
+                ON CONFLICT(tenant_key_hash, awb) DO UPDATE SET
                    brand = EXCLUDED.brand,
                    status = CASE WHEN shipments.status = 'NDR' THEN EXCLUDED.status ELSE shipments.status END,
                    payment_mode = CASE WHEN shipments.status = 'NDR' THEN EXCLUDED.payment_mode ELSE shipments.payment_mode END,
@@ -321,6 +344,7 @@ def upsert_shipment_from_ndr(ndr: dict[str, Any]) -> None:
                 """
             ),
             {
+                "tkh": tkh,
                 "awb": ndr.get("awb"),
                 "brand": ndr.get("brand") or "Dellivery",
                 "pm": ndr.get("payment_mode"),
@@ -339,11 +363,12 @@ def upsert_shipment_from_ndr(ndr: dict[str, Any]) -> None:
         )
 
 
-def apply_shipment_snapshot(snap: dict[str, Any] | None) -> None:
-    if not snap or not snap.get("awb"):
+def apply_shipment_snapshot(snap: dict[str, Any] | None, *, tenant_key_hash: str | None = None) -> None:
+    if not isinstance(snap, dict) or not snap.get("awb"):
         return
-    addr = snap.get("address") or {}
-    nxt = snap.get("next_attempt") or {}
+    tkh = tenant_scope(tenant_key_hash=tenant_key_hash)
+    addr = snap.get("address") if isinstance(snap.get("address"), dict) else {}
+    nxt = snap.get("next_attempt") if isinstance(snap.get("next_attempt"), dict) else {}
     with _conn_ctx() as conn:
         conn.execute(
             sql_text(
@@ -351,10 +376,11 @@ def apply_shipment_snapshot(snap: dict[str, Any] | None) -> None:
                 UPDATE shipments SET status=:st, payment_mode=:pm, cod_amount=:cod, address_line1=:l1, address_landmark=:lm,
                    address_city=:city, address_pincode=:pin, opted_out=:oo, next_attempt_date=:nd, next_attempt_slot=:ns,
                    raw=:raw, updated_at=:ts
-                WHERE awb=:awb
+                WHERE tenant_key_hash=:tkh AND awb=:awb
                 """
             ),
             {
+                "tkh": tkh,
                 "st": snap.get("status"),
                 "pm": snap.get("payment_mode"),
                 "cod": snap.get("cod_amount"),
@@ -372,26 +398,33 @@ def apply_shipment_snapshot(snap: dict[str, Any] | None) -> None:
         )
 
 
-def mark_shipment_opted_out(awb: str, now_s: str | None = None) -> None:
+def mark_shipment_opted_out(awb: str, now_s: str | None = None, *, tenant_key_hash: str | None = None) -> None:
+    tkh = tenant_scope(tenant_key_hash=tenant_key_hash)
     with _conn_ctx() as conn:
         conn.execute(
-            sql_text("UPDATE shipments SET opted_out = 1, updated_at = :ts WHERE awb = :awb"),
-            {"ts": now_s or now_iso(), "awb": awb},
+            sql_text("UPDATE shipments SET opted_out = 1, updated_at = :ts WHERE tenant_key_hash = :tkh AND awb = :awb"),
+            {"ts": now_s or now_iso(), "tkh": tkh, "awb": awb},
         )
 
 
-def upsert_ndr(ndr: dict[str, Any]) -> bool:
+def upsert_ndr(ndr: dict[str, Any], *, tenant_key_hash: str | None = None) -> bool:
+    tkh = tenant_scope(tenant_key_hash=tenant_key_hash)
+    nid = ndr.get("ndr_id")
+    if not nid:
+        sig = f"{ndr.get('awb') or ''}:{ndr.get('reason_code') or ''}:{ndr.get('attempted_at') or ''}"
+        nid = "ndr_" + hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
     with _conn_ctx() as conn:
         res = conn.execute(
             sql_text(
                 """
-                INSERT INTO ndr_events (ndr_id, awb, reason_code, courier_remark, attempt_no, attempted_at, raw, created_at)
-                VALUES (:nid, :awb, :rc, :cr, :ano, :aat, :raw, :now_s)
-                ON CONFLICT(ndr_id) DO UPDATE SET raw = EXCLUDED.raw, reason_code = EXCLUDED.reason_code
+                INSERT INTO ndr_events (tenant_key_hash, ndr_id, awb, reason_code, courier_remark, attempt_no, attempted_at, raw, created_at)
+                VALUES (:tkh, :nid, :awb, :rc, :cr, :ano, :aat, :raw, :now_s)
+                ON CONFLICT(tenant_key_hash, ndr_id) DO UPDATE SET raw = EXCLUDED.raw, reason_code = EXCLUDED.reason_code
                 """
             ),
             {
-                "nid": ndr.get("ndr_id"),
+                "tkh": tkh,
+                "nid": nid,
                 "awb": ndr.get("awb"),
                 "rc": ndr.get("reason_code") or "UNKNOWN",
                 "cr": ndr.get("courier_remark"),
@@ -404,28 +437,67 @@ def upsert_ndr(ndr: dict[str, Any]) -> bool:
         return (res.rowcount or 0) > 0
 
 
-def get_shipment(awb: str) -> dict[str, Any] | None:
+def get_shipment(awb: str, *, tenant_key_hash: str | None = None) -> dict[str, Any] | None:
     with _conn_ctx() as conn:
-        return _mapping_dict(conn.execute(sql_text("SELECT * FROM shipments WHERE awb = :a"), {"a": awb}).mappings().fetchone())
+        if tenant_key_hash is not None:
+            row = conn.execute(
+                sql_text("SELECT * FROM shipments WHERE tenant_key_hash = :tkh AND awb = :a"),
+                {"tkh": tenant_key_hash, "a": awb},
+            ).mappings().fetchone()
+        else:
+            row = conn.execute(
+                sql_text(
+                    "SELECT * FROM shipments WHERE awb = :a ORDER BY CASE WHEN tenant_key_hash = 'default' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1"
+                ),
+                {"a": awb},
+            ).mappings().fetchone()
+        return _mapping_dict(row)
 
 
-def get_ndr(ndr_id: str) -> dict[str, Any] | None:
+def get_ndr(ndr_id: str, *, tenant_key_hash: str | None = None) -> dict[str, Any] | None:
     with _conn_ctx() as conn:
-        return _mapping_dict(conn.execute(sql_text("SELECT * FROM ndr_events WHERE ndr_id = :id"), {"id": ndr_id}).mappings().fetchone())
+        if tenant_key_hash is not None:
+            row = conn.execute(
+                sql_text("SELECT * FROM ndr_events WHERE tenant_key_hash = :tkh AND ndr_id = :id"),
+                {"tkh": tenant_key_hash, "id": ndr_id},
+            ).mappings().fetchone()
+        else:
+            row = conn.execute(
+                sql_text(
+                    "SELECT * FROM ndr_events WHERE ndr_id = :id ORDER BY CASE WHEN tenant_key_hash = 'default' THEN 0 ELSE 1 END LIMIT 1"
+                ),
+                {"id": ndr_id},
+            ).mappings().fetchone()
+        return _mapping_dict(row)
 
 
-def get_latest_ndr_for_awb(awb: str) -> dict[str, Any] | None:
+def get_latest_ndr_for_awb(awb: str, *, tenant_key_hash: str | None = None) -> dict[str, Any] | None:
     with _conn_ctx() as conn:
-        return _mapping_dict(
-            conn.execute(sql_text("SELECT * FROM ndr_events WHERE awb = :a ORDER BY attempted_at DESC LIMIT 1"), {"a": awb}).mappings().fetchone()
-        )
+        if tenant_key_hash is not None:
+            row = conn.execute(
+                sql_text("SELECT * FROM ndr_events WHERE tenant_key_hash = :tkh AND awb = :a ORDER BY attempted_at DESC LIMIT 1"),
+                {"tkh": tenant_key_hash, "a": awb},
+            ).mappings().fetchone()
+        else:
+            row = conn.execute(
+                sql_text("SELECT * FROM ndr_events WHERE awb = :a ORDER BY attempted_at DESC LIMIT 1"),
+                {"a": awb},
+            ).mappings().fetchone()
+        return _mapping_dict(row)
 
 
-def list_ndrs_by_awb(awb: str) -> list[dict[str, Any]]:
+def list_ndrs_by_awb(awb: str, *, tenant_key_hash: str | None = None) -> list[dict[str, Any]]:
     with _conn_ctx() as conn:
-        rows = conn.execute(
-            sql_text("SELECT * FROM ndr_events WHERE awb = :a ORDER BY attempt_no ASC, attempted_at ASC"), {"a": awb}
-        ).mappings().fetchall()
+        if tenant_key_hash is not None:
+            rows = conn.execute(
+                sql_text("SELECT * FROM ndr_events WHERE tenant_key_hash = :tkh AND awb = :a ORDER BY attempt_no ASC, attempted_at ASC"),
+                {"tkh": tenant_key_hash, "a": awb},
+            ).mappings().fetchall()
+        else:
+            rows = conn.execute(
+                sql_text("SELECT * FROM ndr_events WHERE awb = :a ORDER BY attempt_no ASC, attempted_at ASC"),
+                {"a": awb},
+            ).mappings().fetchall()
         return [dict(r) for r in rows]
 
 
@@ -450,20 +522,23 @@ def create_conversation(
     ndr: dict[str, Any] | None,
     language: str,
     tms_key: str | None,
+    tenant_key_hash: str | None = None,
     source: str = "api",
     now: str | None = None,
 ) -> dict[str, Any] | None:
     ts = now or now_iso()
+    scope_hash = tenant_scope(tenant_key_hash=tenant_key_hash)
     with _conn_ctx() as conn:
         conn.execute(
             sql_text(
                 """
-                INSERT INTO conversations (id, awb, ndr_id, brand, reason_code, language, status, tms_key, tms_key_hash, source, created_at, updated_at)
-                VALUES (:id, :awb, :nid, :brand, :rc, :lang, 'new', :tk, :tkh, :src, :ts, :ts)
+                INSERT INTO conversations (id, tenant_key_hash, awb, ndr_id, brand, reason_code, language, status, tms_key, tms_key_hash, source, created_at, updated_at)
+                VALUES (:id, :tenant_kh, :awb, :nid, :brand, :rc, :lang, 'new', :tk, :tkh, :src, :ts, :ts)
                 """
             ),
             {
                 "id": id,
+                "tenant_kh": scope_hash,
                 "awb": awb,
                 "nid": ndr.get("ndr_id") if ndr else None,
                 "brand": ndr.get("brand") if ndr else None,
@@ -574,7 +649,7 @@ def list_conversations(
     )
     sql = (
         f"SELECT c.*, s.customer_name, s.customer_phone FROM conversations c "
-        f"LEFT JOIN shipments s ON s.awb = c.awb WHERE {' AND '.join(where)} "
+        f"LEFT JOIN shipments s ON s.awb = c.awb AND s.tenant_key_hash = c.tenant_key_hash WHERE {' AND '.join(where)} "
         f"ORDER BY COALESCE(c.last_message_at, c.created_at) DESC LIMIT :lim OFFSET :off"
     )
     stmt = sql_text(sql)
@@ -709,18 +784,20 @@ def create_write(
     action: str,
     payload: dict[str, Any],
     idempotency_key: str,
+    tenant_key_hash: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any] | None:
     ts = now or now_iso()
+    tkh = tenant_scope(tenant_key_hash=tenant_key_hash)
     with _conn_ctx() as conn:
         conn.execute(
             sql_text(
                 """
-                INSERT INTO writes (id, conversation_id, awb, action, payload, idempotency_key, status, attempts, created_at, updated_at)
-                VALUES (:id, :cid, :awb, :act, :pl, :ik, 'pending', 0, :ts, :ts)
+                INSERT INTO writes (id, tenant_key_hash, conversation_id, awb, action, payload, idempotency_key, status, attempts, created_at, updated_at)
+                VALUES (:id, :tkh, :cid, :awb, :act, :pl, :ik, 'pending', 0, :ts, :ts)
                 """
             ),
-            {"id": id, "cid": conversation_id, "awb": awb, "act": action, "pl": json.dumps(payload), "ik": idempotency_key, "ts": ts},
+            {"id": id, "tkh": tkh, "cid": conversation_id, "awb": awb, "act": action, "pl": json.dumps(payload), "ik": idempotency_key, "ts": ts},
         )
     return get_write(idempotency_key)
 
@@ -745,9 +822,15 @@ def update_write(idempotency_key: str, patch: dict[str, Any]) -> None:
         conn.execute(sql_text(f"UPDATE writes SET {', '.join(sets)} WHERE idempotency_key = :ik"), params)
 
 
-def list_writes(awb: str) -> list[dict[str, Any]]:
+def list_writes(awb: str, *, tenant_key_hash: str | None = None) -> list[dict[str, Any]]:
     with _conn_ctx() as conn:
-        rows = conn.execute(sql_text("SELECT * FROM writes WHERE awb = :a ORDER BY created_at ASC"), {"a": awb}).mappings().fetchall()
+        if tenant_key_hash is not None:
+            rows = conn.execute(
+                sql_text("SELECT * FROM writes WHERE tenant_key_hash = :tkh AND awb = :a ORDER BY created_at ASC"),
+                {"tkh": tenant_key_hash, "a": awb},
+            ).mappings().fetchall()
+        else:
+            rows = conn.execute(sql_text("SELECT * FROM writes WHERE awb = :a ORDER BY created_at ASC"), {"a": awb}).mappings().fetchall()
         return [dict(r) for r in rows]
 
 
@@ -771,20 +854,29 @@ def add_timeline(
     detail: Any = None,
     source: str = "agent",
     at: str | None = None,
+    *,
+    tenant_key_hash: str | None = None,
 ) -> None:
     detail_str = None if detail is None else (detail if isinstance(detail, str) else json.dumps(detail))
+    tkh = tenant_scope(tenant_key_hash=tenant_key_hash)
     with _conn_ctx() as conn:
         conn.execute(
-            sql_text("INSERT INTO timeline (awb, conversation_id, event, detail, source, at) VALUES (:a, :c, :e, :d, :s, :at)"),
-            {"a": awb, "c": conversation_id, "e": event_name, "d": detail_str, "s": source, "at": at or now_iso()},
+            sql_text("INSERT INTO timeline (tenant_key_hash, awb, conversation_id, event, detail, source, at) VALUES (:tkh, :a, :c, :e, :d, :s, :at)"),
+            {"tkh": tkh, "a": awb, "c": conversation_id, "e": event_name, "d": detail_str, "s": source, "at": at or now_iso()},
         )
 
 
-def list_timeline(awb: str, limit: int = 200) -> list[dict[str, Any]]:
+def list_timeline(awb: str, limit: int = 200, *, tenant_key_hash: str | None = None) -> list[dict[str, Any]]:
     with _conn_ctx() as conn:
-        rows = conn.execute(
-            sql_text("SELECT * FROM timeline WHERE awb = :a ORDER BY at ASC, id ASC LIMIT :lim"), {"a": awb, "lim": limit}
-        ).mappings().fetchall()
+        if tenant_key_hash is not None:
+            rows = conn.execute(
+                sql_text("SELECT * FROM timeline WHERE tenant_key_hash = :tkh AND awb = :a ORDER BY at ASC, id ASC LIMIT :lim"),
+                {"tkh": tenant_key_hash, "a": awb, "lim": limit},
+            ).mappings().fetchall()
+        else:
+            rows = conn.execute(
+                sql_text("SELECT * FROM timeline WHERE awb = :a ORDER BY at ASC, id ASC LIMIT :lim"), {"a": awb, "lim": limit}
+            ).mappings().fetchall()
         return [dict(r) for r in rows]
 
 

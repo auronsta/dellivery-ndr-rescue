@@ -16,6 +16,7 @@ from backend.db import (
     get_write,
     list_recoverable_writes,
     release_db_lock,
+    tenant_scope,
     uid,
     update_write,
     with_tx,
@@ -34,9 +35,17 @@ def _safe_parse(value: Any) -> Any:
         return None
 
 
-def idempotency_key_for(awb: str, action: str, payload: dict[str, Any] | None) -> str:
+def idempotency_key_for(
+    awb: str,
+    action: str,
+    payload: dict[str, Any] | None,
+    *,
+    tenant_hash: str | None = None,
+) -> str:
     stable = json.dumps(payload or {}, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(stable.encode("utf-8")).hexdigest()[:16]
+    if tenant_hash:
+        return f"idem-{awb}-{action}-{tenant_hash[:8]}-{digest}"
     return f"idem-{awb}-{action}-{digest}"
 
 
@@ -64,7 +73,7 @@ def matches_action(action: str, payload: dict[str, Any] | None, snap: dict[str, 
     if action == "address_update":
         addr = snap.get("address") or {}
         same_pin = str(addr.get("pincode") or "") == str(p.get("pincode") or "")
-        norm = lambda s: re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+        norm = lambda s: re.sub(r"[\W_]+", "", str(s or "").lower(), flags=re.UNICODE)
         return same_pin and norm(addr.get("line1")) == norm(p.get("line1"))
     if action == "prepaid":
         return str(snap.get("payment_mode") or "").upper().startswith("PREPAID")
@@ -82,9 +91,13 @@ async def execute_write(
     awb: str,
     action: str,
     payload: dict[str, Any] | None,
+    tenant_hash: str | None = None,
+    tenant_key_hash: str | None = None,
     logger: Any = None,
 ) -> dict[str, Any]:
-    key = idempotency_key_for(awb, action, payload)
+    key = idempotency_key_for(awb, action, payload, tenant_hash=tenant_hash)
+    tkh = tenant_scope(tenant_key_hash=tenant_key_hash or tenant_hash)
+    existing_status: str | None = None
     with with_tx():
         row = get_write(key)
         if row and row.get("status") == "success":
@@ -93,6 +106,7 @@ async def execute_write(
             attempts = int(row.get("attempts") or 0)
         else:
             guard_done = False
+            existing_status = row.get("status") if row else None
             guard_row = row or create_write(
                 id=uid("w_"),
                 conversation_id=conversation_id,
@@ -100,6 +114,7 @@ async def execute_write(
                 action=action,
                 payload=payload or {},
                 idempotency_key=key,
+                tenant_key_hash=tkh,
             )
             attempts = int((guard_row or {}).get("attempts") or 0) + 1
             update_write(key, {"attempts": attempts, "status": "pending", "last_error": None})
@@ -107,13 +122,24 @@ async def execute_write(
     if guard_done:
         return {"response": _safe_parse(guard_row.get("response")), "deduped": True, "recovered": False, "idempotencyKey": key}
 
+    # Reconcile via GET before re-POSTing if an earlier attempt left the write in unknown/pending state
+    if existing_status in ("unknown", "pending"):
+        try:
+            snap = await client.get_shipment(awb)
+            if matches_action(action, payload, snap):
+                update_write(key, {"status": "success", "response": json.dumps(snap), "last_error": "reconciled via GET before retry"})
+                apply_shipment_snapshot(snap, tenant_key_hash=tkh)
+                return {"response": snap, "deduped": False, "recovered": True, "idempotencyKey": key}
+        except Exception:
+            pass
+
     try:
         res = await _dispatch(client, action, awb, payload or {}, key)
         if res is None:
             raise TmsError("Empty response from TMS write", status=200, code="EMPTY_RESPONSE", retryable=True)
         update_write(key, {"status": "success", "response": json.dumps(res)})
         if isinstance(res, dict) and res.get("awb"):
-            apply_shipment_snapshot(res)
+            apply_shipment_snapshot(res, tenant_key_hash=tkh)
         return {"response": res, "deduped": False, "recovered": False, "idempotencyKey": key}
     except Exception as err:
         retryable = bool(getattr(err, "retryable", False))
@@ -123,7 +149,7 @@ async def execute_write(
                 snap = await client.get_shipment(awb)
                 if matches_action(action, payload, snap):
                     update_write(key, {"status": "success", "response": json.dumps(snap), "last_error": "response lost; verified with GET"})
-                    apply_shipment_snapshot(snap)
+                    apply_shipment_snapshot(snap, tenant_key_hash=tkh)
                     return {"response": snap, "deduped": False, "recovered": True, "idempotencyKey": key}
             except Exception:
                 pass
@@ -147,6 +173,7 @@ async def retry_unknown_writes(
         lock_name = f"write:{row['idempotency_key']}"
         if not acquire_db_lock(lock_name, owner, 15000):
             continue
+        tkh = row.get("tenant_key_hash") or "default"
         payload = _safe_parse(row.get("payload")) or {}
         try:
             latest = get_write(row["idempotency_key"])
@@ -156,7 +183,7 @@ async def retry_unknown_writes(
                 snap = await client.get_shipment(row["awb"])
                 if matches_action(row["action"], payload, snap):
                     update_write(row["idempotency_key"], {"status": "success", "response": json.dumps(snap), "last_error": "reconciled via GET"})
-                    apply_shipment_snapshot(snap)
+                    apply_shipment_snapshot(snap, tenant_key_hash=tkh)
                     results.append({"idempotencyKey": row["idempotency_key"], "ok": True, "recovered": True})
                     continue
             except Exception:
@@ -168,6 +195,7 @@ async def retry_unknown_writes(
                 awb=row["awb"],
                 action=row["action"],
                 payload=payload,
+                tenant_key_hash=tkh,
                 logger=logger,
             )
             results.append({"idempotencyKey": row["idempotency_key"], "ok": True, "recovered": res["recovered"]})

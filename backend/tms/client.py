@@ -38,19 +38,20 @@ def _jitter(ms: int) -> int:
 
 
 def _parse_retry_after_ms(headers: httpx.Headers | dict[str, str], body: Any) -> int:
+    max_ms = 60000
     raw = headers.get("retry-after") or headers.get("Retry-After")
     if raw:
         try:
-            return max(0, int(float(raw) * 1000))
+            return min(max_ms, max(0, int(float(raw) * 1000)))
         except ValueError:
             try:
                 dt = parsedate_to_datetime(raw)
-                return max(0, int((dt.timestamp() - __import__("time").time()) * 1000))
+                return min(max_ms, max(0, int((dt.timestamp() - __import__("time").time()) * 1000)))
             except Exception:
                 pass
     if isinstance(body, dict) and body.get("retry_after") is not None:
         try:
-            return max(0, int(float(body["retry_after"]) * 1000))
+            return min(max_ms, max(0, int(float(body["retry_after"]) * 1000)))
         except (TypeError, ValueError):
             pass
     return 1000
@@ -140,7 +141,7 @@ class TmsClient:
                 )
             raise TmsError("TMS rate limit exceeded", status=429, code="RATE_LIMITED", retryable=True, body=parsed)
 
-        if status >= 500:
+        if status == 408 or status >= 500:
             if attempt < self.max_attempts:
                 wait = _jitter(DEFAULT_BACKOFF_MS[min(attempt - 1, len(DEFAULT_BACKOFF_MS) - 1)])
                 await asyncio.sleep(wait / 1000.0)
@@ -170,16 +171,28 @@ class TmsClient:
 
     @staticmethod
     async def create_tenant(*, base_url: str = "https://d2fx6o52qv8n2b.cloudfront.net", name: str = "Dellivery NDR Rescue") -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            res = await client.post(
-                f"{base_url.rstrip('/')}/v1/sandbox/tenants",
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-                json={"name": name},
-            )
-        parsed = res.json() if res.text else {}
-        if not res.is_success or not parsed.get("api_key"):
-            raise TmsError(f"Tenant creation failed ({res.status_code})", status=res.status_code, code="TENANT_ERROR", retryable=res.status_code >= 500, body=parsed)
-        return parsed
+        last_res = None
+        last_parsed: Any = {}
+        for attempt in range(1, 4):
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                res = await client.post(
+                    f"{base_url.rstrip('/')}/v1/sandbox/tenants",
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    json={"name": name},
+                )
+            last_res = res
+            try:
+                last_parsed = res.json() if res.text else {}
+            except Exception:
+                last_parsed = {}
+            if res.is_success and isinstance(last_parsed, dict) and last_parsed.get("api_key"):
+                return last_parsed
+            if res.status_code >= 500 and attempt < 3:
+                await asyncio.sleep(0.5 * attempt)
+                continue
+            break
+        status = last_res.status_code if last_res is not None else 0
+        raise TmsError(f"Tenant creation failed ({status})", status=status, code="TENANT_ERROR", retryable=status >= 500, body=last_parsed)
 
     async def get_ndr_page(
         self, *, page: int = 1, per_page: int = 50, status: str | None = "open", awb: str | None = None
@@ -194,21 +207,30 @@ class TmsClient:
     async def get_all_ndrs(self, *, status: str = "open", per_page: int = 50, max_pages: int = 200) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         page: int | None = 1
+        seen_pages: set[int] = set()
         steps = 0
-        while page is not None and page <= max_pages and steps < max_pages:
+        while page is not None and page not in seen_pages and page <= max_pages and steps < max_pages:
+            seen_pages.add(page)
             steps += 1
-            data = await self.get_ndr_page(page=page, per_page=per_page, status=status)
+            try:
+                data = await self.get_ndr_page(page=page, per_page=per_page, status=status)
+            except TmsError as err:
+                # Expired pagination cursor on later pages stops cleanly without dropping already fetched pages
+                if page > 1 and err.status in (404, 410):
+                    break
+                raise
             rows = data.get("data") if isinstance(data, dict) else None
             if isinstance(rows, list):
-                out.extend(rows)
-            page = data.get("next_page") if isinstance(data, dict) else None
+                out.extend(r for r in rows if isinstance(r, dict))
+            nxt = data.get("next_page") if isinstance(data, dict) else None
+            page = int(nxt) if isinstance(nxt, int) or (isinstance(nxt, str) and nxt.isdigit()) else None
         return out
 
     async def get_ndr_by_awb(self, awb: str) -> dict[str, Any] | None:
         data = await self.get_ndr_page(page=1, per_page=50, status=None, awb=awb)
         rows = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), list) else []
         matches = sorted(
-            [r for r in rows if r.get("awb") == awb],
+            [r for r in rows if isinstance(r, dict) and r.get("awb") == awb],
             key=lambda r: str(r.get("attempted_at") or ""),
             reverse=True,
         )
@@ -216,13 +238,13 @@ class TmsClient:
             return matches[0]
         if not rows:
             snap = await self.get_shipment(awb)
-            if snap:
+            if isinstance(snap, dict) and snap.get("awb"):
                 return {
                     "awb": awb,
                     "brand": snap.get("brand"),
                     "reason_code": None,
                     "customer": {},
-                    "address": snap.get("address"),
+                    "address": snap.get("address") if isinstance(snap.get("address"), dict) else {},
                     "payment_mode": snap.get("payment_mode"),
                     "cod_amount": snap.get("cod_amount"),
                 }

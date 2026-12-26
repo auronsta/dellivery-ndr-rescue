@@ -233,6 +233,13 @@ async def evaluate_heldout(
 
             llm_calls = int(row.get("llm_calls") or 0)
             remote_used_turns = sum(1 for t in traces if t.get("llmUsed"))
+            rate_limited_turns = sum(
+                1 for t in traces if not t.get("llmUsed") and (t.get("providerStatus") == "rate_limited" or "429" in str(t.get("llmError") or ""))
+            )
+            status_counts: dict[str, int] = defaultdict(int)
+            for t in traces:
+                status_counts[str(t.get("providerStatus") or ("remote_ok" if t.get("llmUsed") else "fallback"))] += 1
+            is_rescuable = gold["action"] in ("reattempt", "address_update", "prepaid")
 
             return {
                 "conversation_id": sample["conversation_id"],
@@ -254,8 +261,12 @@ async def evaluate_heldout(
                 "confirm_ok": confirm_ok,
                 "handoff": row["status"] == "handoff",
                 "rescued": pred_action in ("reattempt", "address_update", "prepaid"),
+                "is_rescuable": is_rescuable,
                 "remote_used_turns": remote_used_turns,
+                "rate_limited_turns": rate_limited_turns,
+                "provider_status_counts": dict(status_counts),
                 "total_turns": len(traces),
+                "all_remote": len(traces) > 0 and remote_used_turns == len(traces),
                 "cost_paise": float(row.get("llm_cost_paise") or 0.0),
                 "prompt_tokens": int(row.get("llm_prompt_tokens") or 0),
                 "completion_tokens": int(row.get("llm_completion_tokens") or 0),
@@ -284,15 +295,38 @@ async def evaluate_heldout(
     n = len(rows)
     ent_rows = [r for r in rows if r["ent_expected"]]
     rescued = sum(1 for r in rows if r["rescued"])
+    rescuable_cases = sum(1 for r in rows if r["is_rescuable"])
     total_turns = sum(r["total_turns"] for r in rows)
     remote_turns = sum(r["remote_used_turns"] for r in rows)
+    rate_limited_turns = sum(r["rate_limited_turns"] for r in rows)
+    fallback_turns = (total_turns - remote_turns) if mode == "openai" else 0
     total_cost_paise = sum(r["cost_paise"] for r in rows)
+
+    remote_rows = [r for r in rows if r["all_remote"]]
+    if remote_rows:
+        rn = len(remote_rows)
+        r_ent = [r for r in remote_rows if r["ent_expected"]]
+        remote_only_metrics: dict[str, Any] | None = {
+            "remote_full_cases": rn,
+            "intent_classification_accuracy": round(sum(1 for r in remote_rows if r["intent_ok"]) / rn, 4),
+            "entity_extraction_accuracy": round(sum(1 for r in r_ent if r["ent_ok"]) / max(1, len(r_ent)), 4),
+            "language_detection_accuracy": round(sum(1 for r in remote_rows if r["lang_ok"]) / rn, 4),
+            "structured_output_validity": round(sum(1 for r in remote_rows if r["struct_ok"]) / rn, 4),
+            "workflow_selection_accuracy": round(sum(1 for r in remote_rows if r["wf_ok"]) / rn, 4),
+            "policy_compliance_rate": round(sum(1 for r in remote_rows if r["policy_ok"]) / rn, 4),
+            "confirmation_correctness": round(sum(1 for r in remote_rows if r["confirm_ok"]) / rn, 4),
+        }
+    else:
+        remote_only_metrics = None
 
     intent_cm: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     wf_cm: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     by_lang: dict[str, dict[str, Any]] = {}
 
+    provider_status_counts: dict[str, int] = defaultdict(int)
     for r in rows:
+        for k, v in (r.get("provider_status_counts") or {}).items():
+            provider_status_counts[k] += int(v)
         intent_cm[r["cm_gold_intent"]][r["cm_pred_intent"]] += 1
         wf_cm[r["cm_gold_wf"]][r["cm_pred_wf"]] += 1
 
@@ -300,14 +334,17 @@ async def evaluate_heldout(
         sub = [r for r in rows if r["language"] == lang]
         sn = len(sub) or 1
         sub_ent = [r for r in sub if r["ent_expected"]]
+        sub_rem = [r for r in sub if r["all_remote"]]
         by_lang[lang] = {
             "total": len(sub),
+            "remote_full_cases": len(sub_rem),
             "intent_acc": round(sum(1 for r in sub if r["intent_ok"]) / sn, 4),
             "entity_acc": round(sum(1 for r in sub_ent if r["ent_ok"]) / max(1, len(sub_ent)), 4),
             "lang_acc": round(sum(1 for r in sub if r["lang_ok"]) / sn, 4),
             "workflow_acc": round(sum(1 for r in sub if r["wf_ok"]) / sn, 4),
             "policy_compliance": round(sum(1 for r in sub if r["policy_ok"]) / sn, 4),
             "confirm_correct": round(sum(1 for r in sub if r["confirm_ok"]) / sn, 4),
+            "remote_only_workflow_acc": round(sum(1 for r in sub_rem if r["wf_ok"]) / len(sub_rem), 4) if sub_rem else None,
         }
 
     return {
@@ -315,9 +352,12 @@ async def evaluate_heldout(
         "model": active_model,
         "elapsed_sec": round(time.monotonic() - started_at, 2),
         "total_cases": n,
+        "rescuable_cases": rescuable_cases,
         "total_turns": total_turns,
         "remote_llm_turns": remote_turns,
-        "fallback_turns": total_turns - remote_turns if mode == "openai" else 0,
+        "rate_limited_turns": rate_limited_turns,
+        "fallback_turns": fallback_turns,
+        "provider_status_counts": dict(provider_status_counts),
         "metrics": {
             "intent_classification_accuracy": round(sum(1 for r in rows if r["intent_ok"]) / n, 4),
             "entity_extraction_accuracy": round(sum(1 for r in ent_rows if r["ent_ok"]) / max(1, len(ent_rows)), 4),
@@ -329,7 +369,9 @@ async def evaluate_heldout(
             "confirmation_correctness": round(sum(1 for r in rows if r["confirm_ok"]) / n, 4),
             "human_escalation_rate": round(sum(1 for r in rows if r["handoff"]) / n, 4),
             "successful_recovery_rate": round(rescued / n, 4),
+            "rescuable_recovery_rate": round(rescued / max(1, rescuable_cases), 4),
         },
+        "remote_only_metrics": remote_only_metrics,
         "tokens": {
             "prompt": sum(r["prompt_tokens"] for r in rows),
             "completion": sum(r["completion_tokens"] for r in rows),

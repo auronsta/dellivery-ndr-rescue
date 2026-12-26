@@ -38,6 +38,7 @@ from backend.db import (
     list_writes,
     log_webhook,
     set_brand_config,
+    tenant_scope,
     upsert_ndr,
     upsert_shipment_from_ndr,
 )
@@ -208,15 +209,16 @@ async def get_conversation_detail(req: Request, conv_id: str):
     if not for_customer:
         if brand_err := check_brand_access(conv.get("brand")):
             return brand_err
+    tkh = conv.get("tenant_key_hash") or "default"
     return api_json(
         conversation_detail(
             conv,
             list_messages(conv_id),
-            list_timeline(conv["awb"]),
-            list_writes(conv["awb"]),
-            get_shipment(conv["awb"]),
+            list_timeline(conv["awb"], tenant_key_hash=tkh),
+            list_writes(conv["awb"], tenant_key_hash=tkh),
+            get_shipment(conv["awb"], tenant_key_hash=tkh),
             for_customer=for_customer,
-            attempts=list_ndrs_by_awb(conv["awb"]),
+            attempts=list_ndrs_by_awb(conv["awb"], tenant_key_hash=tkh),
         )
     )
 
@@ -350,15 +352,16 @@ async def get_customer_chat(req: Request, conv_id: str):
     conv = get_conversation(conv_id)
     if not conv:
         return error_response("Conversation not found", 404)
+    tkh = conv.get("tenant_key_hash") or "default"
     return api_json(
         conversation_detail(
             conv,
             list_messages(conv_id),
-            list_timeline(conv["awb"]),
-            list_writes(conv["awb"]),
-            get_shipment(conv["awb"]),
+            list_timeline(conv["awb"], tenant_key_hash=tkh),
+            list_writes(conv["awb"], tenant_key_hash=tkh),
+            get_shipment(conv["awb"], tenant_key_hash=tkh),
             for_customer=True,
-            attempts=list_ndrs_by_awb(conv["awb"]),
+            attempts=list_ndrs_by_awb(conv["awb"], tenant_key_hash=tkh),
         )
     )
 
@@ -468,9 +471,14 @@ async def put_brand(req: Request, brand: str):
 # ---------------------------------------------------------------------------
 
 
+MAX_WEBHOOK_BYTES = 512 * 1024
+
+
 @app.post("/api/webhooks/tms")
 async def post_webhook_tms(req: Request):
     raw = await req.body()
+    if len(raw) > MAX_WEBHOOK_BYTES:
+        return api_json({"ok": False, "error": {"message": "Webhook payload too large"}}, status_code=413)
     try:
         payload = json.loads(raw.decode("utf-8")) if raw else None
         if not isinstance(payload, dict):
@@ -499,9 +507,10 @@ async def post_webhook_tms(req: Request):
         sig = f"{ndr['awb']}:{ndr.get('reason_code') or ''}:{ndr.get('attempted_at') or ''}"
         ndr["ndr_id"] = "wh_" + hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
 
-    existed = get_ndr(ndr["ndr_id"]) is not None
-    upsert_shipment_from_ndr(ndr)
-    upsert_ndr(ndr)
+    tkh = tenant_scope(config.tms_api_key)
+    existed = get_ndr(ndr["ndr_id"], tenant_key_hash=tkh) is not None
+    upsert_shipment_from_ndr(ndr, tenant_key_hash=tkh)
+    upsert_ndr(ndr, tenant_key_hash=tkh)
     if not existed and config.auto_start_new and config.tms_api_key:
         try:
             await get_agent().start_conversation(awb=ndr["awb"], tms_key=config.tms_api_key, ndr=ndr, source="webhook")
@@ -589,10 +598,18 @@ async def eval_start_conversation(req: Request):
     body, err_res = await _parse_json_body(req)
     if err_res:
         return err_res
-    awb = str((body or {}).get("awb") or "").strip()
-    tms_api_key = str((body or {}).get("tms_api_key") or "").strip()
+    raw_awb = (body or {}).get("awb")
+    raw_key = (body or {}).get("tms_api_key")
+    if not isinstance(raw_awb, str) or not isinstance(raw_key, str):
+        return error_response("awb and tms_api_key must be strings", 400)
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw_awb):
+        return error_response("awb contains invalid control characters", 400)
+    awb = raw_awb.strip()
+    tms_api_key = raw_key.strip()
     if not awb or not tms_api_key:
         return error_response("awb and tms_api_key are required", 400)
+    if len(awb) > 128 or len(tms_api_key) > 512 or ".." in awb or "/" in awb or "\\" in awb:
+        return error_response("Invalid awb or tms_api_key format", 400)
     try:
         res = await get_agent().start_conversation(awb=awb, tms_key=tms_api_key, source="eval")
         conv = res.get("conversation")
@@ -601,11 +618,12 @@ async def eval_start_conversation(req: Request):
         return api_json({"conversation_id": conv["id"], "messages": res["messages"]})
     except Exception as err:
         upstream_status = getattr(err, "status", 0)
+        safe_msg = sanitize_error_text(str(err))
         if upstream_status in (401, 403):
-            return error_response(str(err) or "Invalid TMS credentials", 401)
+            return error_response(safe_msg or "Invalid TMS credentials", 401)
         if upstream_status == 404 or "no ndr found" in str(err).lower():
-            return error_response(str(err) or "Shipment or NDR not found", 404)
-        return error_response(str(err) or "Could not start conversation", 502)
+            return error_response(safe_msg or "Shipment or NDR not found", 404)
+        return error_response("Could not start conversation", 502)
 
 
 @app.post("/api/eval/conversations/{conv_id}/messages")

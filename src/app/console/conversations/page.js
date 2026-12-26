@@ -8,7 +8,7 @@ import { usePrefs } from '@/components/AppPreferences';
 export default function ConversationsListPage() {
   const { lang, t } = usePrefs();
   const [filter, setFilter] = useState('outreach,awaiting,needs_input,pending_confirm,handoff');
-  const { data, loading, reload } = useApi(`/api/conversations?limit=80${filter ? `&status=${filter}` : ''}`, 8000);
+  const { data, loading, error, reload } = useApi(`/api/conversations?limit=80${filter ? `&status=${filter}` : ''}`, 8000);
   const rows = data?.conversations || [];
 
   return (
@@ -22,6 +22,12 @@ export default function ConversationsListPage() {
           {loading ? t('refreshing') : t('refreshBtn')}
         </button>
       </div>
+
+      {error && (
+        <div className="notice error" role="alert" style={{ marginBottom: 14 }}>
+          {t('errorBanner')} ({error})
+        </div>
+      )}
 
       <div className="panel">
         <div className="filters">

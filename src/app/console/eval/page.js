@@ -6,7 +6,7 @@ import { usePrefs } from '@/components/AppPreferences';
 
 export default function EvalPage() {
   const { t } = usePrefs();
-  const { data, reload } = useApi('/api/eval/runs', 5000);
+  const { data, error, reload } = useApi('/api/eval/runs', 5000);
   const [running, setRunning] = useState(false);
   const [toast, setToast] = useToast();
   const runs = data?.runs || [];
@@ -44,6 +44,12 @@ export default function EvalPage() {
           {latest?.status === 'running' ? t('runningEval') : t('runEvalBtn')}
         </button>
       </div>
+
+      {error && (
+        <div className="notice error" role="alert" style={{ marginBottom: 14 }}>
+          {t('errorBanner')} ({error})
+        </div>
+      )}
 
       {latest?.status === 'running' && (
         <div className="notice" role="status">{latest.id} — {t('runningEval')}</div>

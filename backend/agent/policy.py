@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
-from datetime import date as dt_date, datetime, timezone
+from datetime import date as dt_date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
+from backend.agent.extract import _is_unambiguous_confirm
 from backend.lang import asks_for_promise, is_stop_request, looks_abusive, slot_from_text
+from backend.mask import CARD_RE, CVV_RE
 from backend.time_utils import add_days, day_of_week, format_date_human, is_valid_reattempt_date, ist_ymd, nearest_valid_date
 
 _DAY_WORDS = [
@@ -50,12 +52,14 @@ _BASE_DECISION: dict[str, Any] = {
 
 def extract_pincode(text: str | None) -> dict[str, Any] | None:
     t = str(text or "")
-    m = re.search(r"(?:pincode|pin\s*code|pin|पिनकोड|पिन कोड|பின்கோடு|zip)\s*[:\-]?\s*(\d{4,8})", t, re.IGNORECASE)
+    m = re.search(r"(?:pincode|pin\s*code|pin|पिनकोड|पिन कोड|பின்கோடு|zip)\s*[:\-]?\s*(\d{3}\s+\d{3}|\d{4,8})", t, re.IGNORECASE)
+    if not m:
+        m = re.search(r"(?<!\d)(\d{3}\s+\d{3})(?!\d)", t)
     if not m:
         m = re.search(r"\b(\d{6})\b", t)
     if not m:
         return None
-    val = m.group(1)
+    val = re.sub(r"\s+", "", m.group(1))
     return {"value": val, "validFormat": bool(re.match(r"^\d{6}$", val))}
 
 
@@ -76,10 +80,24 @@ def parse_date_from_text(text: str | None, today: str | None = None) -> str | No
     iso = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", t)
     if iso:
         return iso.group(1)
-    dmy = re.search(r"\b(\d{1,2})[\/\-](\d{1,2})\b", t)
+    # Avoid misreading flat/house/plot slash numbers (e.g. "Flat 12/4") as dd/mm dates
+    cleaned_for_dmy = re.sub(
+        r"\b(?:flat|house|plot|apt|apartment|door|room|h\.?\s*no\.?|no\.?)\s*[:#-]?\s*\d{1,3}\s*[\/\-]\s*\d{1,3}\b",
+        " ",
+        t,
+        flags=re.IGNORECASE,
+    )
+    dmy = re.search(r"\b(\d{1,2})[\/\-](\d{1,2})\b", cleaned_for_dmy)
     if dmy:
-        year = today_ymd[:4]
-        return f"{year}-{dmy.group(2).zfill(2)}-{dmy.group(1).zfill(2)}"
+        day_n, mon_n = int(dmy.group(1)), int(dmy.group(2))
+        try:
+            today_d = dt_date.fromisoformat(today_ymd)
+            cand = dt_date(today_d.year, mon_n, day_n)
+            if cand < today_d - timedelta(days=30):
+                cand = dt_date(today_d.year + 1, mon_n, day_n)
+            return cand.isoformat()
+        except ValueError:
+            return "INVALID_DATE"
     return None
 
 
@@ -196,11 +214,15 @@ async def _handle_address(
     if raw_pin:
         merged["pincode"] = raw_pin["value"]
 
-    if not merged["line1"]:
+    has_house_marker = bool(
+        re.search(r"\d", merged["line1"])
+        or re.search(r"\b(?:flat|house|plot|apt|door|villa|tower|block|no)\b|मकान|फ्लैट|வீடு|பிளாட்", merged["line1"], re.IGNORECASE)
+    )
+    if not merged["line1"] or not has_house_marker:
         return {
             **_BASE_DECISION,
             "type": "ask",
-            "pending": pending if (pending or {}).get("type") == "address_update" else {"type": "address_update", "params": merged},
+            "pending": pending if (pending or {}).get("type") == "address_update" else {"type": "address_update", "params": {**merged, "line1": ""}},
             "status": "needs_input",
             "template": {"key": "ask_address", "params": {}},
             "timelineEvent": "address_requested",
@@ -218,6 +240,16 @@ async def _handle_address(
         }
 
     service = await check_pincode(merged["pincode"])
+    if (service or {}).get("unverified"):
+        return {
+            **_BASE_DECISION,
+            "type": "ask",
+            "pending": {"type": "address_update", "params": merged},
+            "status": "needs_input",
+            "template": {"key": "write_failed", "params": {}},
+            "timelineEvent": "pincode_verification_unavailable",
+            "timelineDetail": {"pincode": merged["pincode"]},
+        }
     if not (service or {}).get("serviceable"):
         return {
             **_BASE_DECISION,
@@ -356,7 +388,10 @@ async def decide(
     if intent == "discount" or asks_for_promise(text):
         return {**base, "type": "reply", "outcome": {"action": "no_promise", "at": now_s}, "template": {"key": "no_promise", "params": {}}, "timelineEvent": "promise_refused"}
 
-    if pending and _CONFIRM_RE.match(str(text or "").strip()):
+    if CARD_RE.search(str(text or "")) or CVV_RE.search(str(text or "")):
+        return {**base, "type": "reply", "clearPending": True, "template": {"key": "fallback", "params": {}}, "timelineEvent": "payment_info_redacted"}
+
+    if pending and _is_unambiguous_confirm(str(text or "").strip(), pending):
         return _confirm_pending(pending, now_dt)
     if pending and _DENY_RE.match(str(text or "").strip()):
         has_replacement = intent in {"reattempt", "address_update", "prepaid"} or bool(
@@ -366,7 +401,7 @@ async def decide(
             return {**base, "type": "reply", "clearPending": True, "template": {"key": "fallback", "params": {}}, "timelineEvent": "proposal_declined"}
         pending = None
     if intent == "confirm":
-        if not pending:
+        if not pending or not _is_unambiguous_confirm(str(text or "").strip(), pending):
             return {**base, "type": "reply", "template": {"key": "fallback", "params": {}}}
         return _confirm_pending(pending, now_dt)
     if intent == "deny":
@@ -379,6 +414,8 @@ async def decide(
         return _handle_reattempt(conv=conv, extraction=extraction, pending=pending, today=today_ymd, lang=lang)
 
     if intent == "prepaid":
+        if str((shipment or {}).get("payment_mode") or "").upper().startswith("PREPAID"):
+            return {**base, "type": "reply", "clearPending": True, "template": {"key": "ask_slot", "params": {}}, "timelineEvent": "already_prepaid"}
         return {**base, "type": "propose", "pending": {"type": "prepaid", "params": {}}, "status": "pending_confirm", "template": {"key": "prepaid_confirm", "params": {"brand": (conv or {}).get("brand") or (ndr or {}).get("brand") or "Dellivery"}}, "timelineEvent": "action_proposed", "timelineDetail": {"action": "prepaid"}}
 
     if intent == "rto":
